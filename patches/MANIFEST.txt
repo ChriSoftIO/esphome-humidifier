@@ -1,0 +1,15 @@
+Parches regenerados contra las ramas de desarrollo actuales.
+UTC: 2026-12-03T21:35:50Z
+No publicados upstream.
+
+esphome branch dev base aab6c120364aa4192d1e9e5884b710d595d79e2a
+91e3ac866e0fcd87b778d92d87ebc103a05069b78d33fd30e79b8fdd321db222  esphome.patch
+
+aioesphomeapi branch main base 63588e2461e636ebc7e1f643c318c2750a3515fe
+89a53ea6451ac24f04509eba52cd902346d5ec0c0ed43ca66bff0343e9794666  aioesphomeapi.patch
+
+home-assistant branch dev base c7a83dce152a971fa7c59b45ac791e00bf540370
+bb6bf24497d0825f988f8b872a042fb6fcb7c2b063aab6ffe04f7951f0779a82  home-assistant.patch
+
+esphome-docs branch current base 06713aa898bbe5708a2dc82fb2e6116e883b516f
+9f58e36516c2c0f72a5f5828acae00d786af31499b530fab3423d3cdb4802347  esphome-docs.patch

@@ -1,0 +1,15 @@
+# Secrets and build artifacts
+secrets.yaml
+*.pass
+*.key
+*.pem
+.env
+.env.*
+current/
+.esphome/
+build/
+__pycache__/
+*.pyc
+.venv/
+.coverage
+.pytest_cache/

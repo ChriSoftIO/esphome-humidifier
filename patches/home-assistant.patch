@@ -1,0 +1,428 @@
+diff --git a/homeassistant/components/esphome/entry_data.py b/homeassistant/components/esphome/entry_data.py
+index 18b42c45..f59a821d 100644
+--- a/homeassistant/components/esphome/entry_data.py
++++ b/homeassistant/components/esphome/entry_data.py
+@@ -30,6 +30,7 @@ from aioesphomeapi import (
+     Event,
+     EventInfo,
+     FanInfo,
++    HumidifierInfo,
+     InfraredInfo,
+     LightInfo,
+     LockInfo,
+@@ -106,6 +107,7 @@ INFO_TYPE_TO_PLATFORM: dict[type[EntityInfo], Platform] = {
+     DateTimeInfo: Platform.DATETIME,
+     EventInfo: Platform.EVENT,
+     FanInfo: Platform.FAN,
++    HumidifierInfo: Platform.HUMIDIFIER,
+     InfraredInfo: Platform.INFRARED,
+     LightInfo: Platform.LIGHT,
+     RadioFrequencyInfo: Platform.RADIO_FREQUENCY,
+diff --git a/homeassistant/components/esphome/humidifier.py b/homeassistant/components/esphome/humidifier.py
+new file mode 100644
+index 00000000..c48bbadb
+--- /dev/null
++++ b/homeassistant/components/esphome/humidifier.py
+@@ -0,0 +1,141 @@
++"""Support for ESPHome humidifiers."""
++
++from functools import partial
++import math
++from typing import Any, override
++
++from aioesphomeapi import EntityInfo, HumidifierInfo, HumidifierState
++
++from homeassistant.components.humidifier import (
++    HumidifierAction,
++    HumidifierDeviceClass,
++    HumidifierEntity,
++    HumidifierEntityFeature,
++)
++from homeassistant.core import callback
++from homeassistant.util.enum import try_parse_enum
++
++from .entity import (
++    EsphomeEntity,
++    convert_api_error_ha_error,
++    esphome_float_state_property,
++    esphome_state_property,
++    platform_async_setup_entry,
++)
++
++PARALLEL_UPDATES = 0
++
++
++class EsphomeHumidifier(
++    EsphomeEntity[HumidifierInfo, HumidifierState], HumidifierEntity
++):
++    """An ESPHome humidifier."""
++
++    @callback
++    @override
++    def _on_static_info_update(self, static_info: EntityInfo) -> None:
++        """Update capabilities from the device's current entity listing."""
++        super()._on_static_info_update(static_info)
++        info = self._static_info
++        self._attr_device_class = try_parse_enum(
++            HumidifierDeviceClass, info.device_class
++        )
++        self._attr_min_humidity = info.min_humidity
++        self._attr_max_humidity = info.max_humidity
++        self._attr_target_humidity_step = (
++            info.humidity_step
++            if math.isfinite(info.humidity_step) and info.humidity_step > 0
++            else None
++        )
++        self._attr_available_modes = list(info.supported_modes) or None
++        self._attr_supported_features = (
++            HumidifierEntityFeature.MODES
++            if info.supported_modes
++            else HumidifierEntityFeature(0)
++        )
++
++    @property
++    @esphome_state_property
++    @override
++    def is_on(self) -> bool:
++        """Return the reported power state."""
++        return self._state.on
++
++    @property
++    @esphome_float_state_property
++    @override
++    def current_humidity(self) -> float | None:
++        """Return the reported current humidity."""
++        return self._state.current_humidity
++
++    @property
++    @esphome_float_state_property
++    @override
++    def target_humidity(self) -> float | None:
++        """Return the reported target humidity."""
++        return self._state.target_humidity
++
++    @property
++    @esphome_state_property
++    @override
++    def mode(self) -> str | None:
++        """Return the reported operating mode."""
++        return self._state.mode or None
++
++    @property
++    @esphome_state_property
++    @override
++    def action(self) -> HumidifierAction | None:
++        """Interpret the active flag according to the device class."""
++        device_class = self._attr_device_class
++        if device_class is None:
++            return None
++        if not self._state.on:
++            return HumidifierAction.OFF
++        if not self._state.active:
++            return HumidifierAction.IDLE
++        if device_class == HumidifierDeviceClass.DEHUMIDIFIER:
++            return HumidifierAction.DRYING
++        return HumidifierAction.HUMIDIFYING
++
++    @convert_api_error_ha_error
++    @override
++    async def async_turn_on(self, **kwargs: Any) -> None:
++        """Turn the humidifier on."""
++        self._client.humidifier_command(
++            key=self._key, on=True, device_id=self._static_info.device_id
++        )
++
++    @convert_api_error_ha_error
++    @override
++    async def async_turn_off(self, **kwargs: Any) -> None:
++        """Turn the humidifier off."""
++        self._client.humidifier_command(
++            key=self._key, on=False, device_id=self._static_info.device_id
++        )
++
++    @convert_api_error_ha_error
++    @override
++    async def async_set_humidity(self, humidity: int) -> None:
++        """Set the target humidity."""
++        self._client.humidifier_command(
++            key=self._key,
++            target_humidity=humidity,
++            device_id=self._static_info.device_id,
++        )
++
++    @convert_api_error_ha_error
++    @override
++    async def async_set_mode(self, mode: str) -> None:
++        """Set the operating mode."""
++        self._client.humidifier_command(
++            key=self._key, mode=mode, device_id=self._static_info.device_id
++        )
++
++
++async_setup_entry = partial(
++    platform_async_setup_entry,
++    info_type=HumidifierInfo,
++    entity_type=EsphomeHumidifier,
++    state_type=HumidifierState,
++)
+diff --git a/tests/components/esphome/test_humidifier.py b/tests/components/esphome/test_humidifier.py
+new file mode 100644
+index 00000000..3e9dd4a3
+--- /dev/null
++++ b/tests/components/esphome/test_humidifier.py
+@@ -0,0 +1,226 @@
++"""Test ESPHome humidifiers."""
++
++from aioesphomeapi import APIClient, HumidifierInfo, HumidifierState
++import pytest
++
++from homeassistant.components.humidifier import HumidifierEntityFeature
++from homeassistant.const import TargetKey
++from homeassistant.core import HomeAssistant
++
++from .conftest import MockGenericDeviceEntryType
++
++
++async def test_humidifier_entity(
++    hass: HomeAssistant,
++    mock_client: APIClient,
++    mock_generic_device_entry: MockGenericDeviceEntryType,
++) -> None:
++    """Discover a humidifier and expose its reported state and capabilities."""
++    await mock_generic_device_entry(
++        mock_client=mock_client,
++        entity_info=[
++            HumidifierInfo(
++                object_id="mist",
++                key=1,
++                name="Mist",
++                min_humidity=30,
++                max_humidity=80,
++                supported_modes=["auto", "sleep"],
++            )
++        ],
++        states=[
++            HumidifierState(
++                key=1, on=True, current_humidity=45, target_humidity=55, mode="auto"
++            )
++        ],
++    )
++    state = hass.states.get("humidifier.test_mist")
++    assert state is not None
++    assert state.state == "on"
++    assert state.attributes["current_humidity"] == 45
++    assert state.attributes["humidity"] == 55
++    assert state.attributes["min_humidity"] == 30
++    assert state.attributes["max_humidity"] == 80
++    assert state.attributes["mode"] == "auto"
++    assert state.attributes["available_modes"] == ["auto", "sleep"]
++    assert state.attributes["supported_features"] & HumidifierEntityFeature.MODES
++
++
++@pytest.mark.parametrize(
++    ("service", "data", "command"),
++    [
++        ("turn_on", {}, {"on": True}),
++        ("turn_off", {}, {"on": False}),
++        ("set_humidity", {"humidity": 60}, {"target_humidity": 60}),
++        ("set_mode", {"mode": "sleep"}, {"mode": "sleep"}),
++    ],
++)
++async def test_humidifier_commands(
++    hass: HomeAssistant,
++    mock_client: APIClient,
++    mock_generic_device_entry: MockGenericDeviceEntryType,
++    service: str,
++    data: dict,
++    command: dict,
++) -> None:
++    """Forward each service with only its intended field and device ID."""
++    await mock_generic_device_entry(
++        mock_client=mock_client,
++        entity_info=[
++            HumidifierInfo(
++                object_id="mist",
++                key=1,
++                name="Mist",
++                min_humidity=30,
++                max_humidity=80,
++                supported_modes=["auto", "sleep"],
++            )
++        ],
++        states=[HumidifierState(key=1, on=True, target_humidity=55, mode="auto")],
++    )
++    await hass.services.async_call(
++        "humidifier",
++        service,
++        {TargetKey.ENTITY_ID: "humidifier.test_mist", **data},
++        blocking=True,
++    )
++    mock_client.humidifier_command.assert_called_once_with(
++        key=1, device_id=0, **command
++    )
++
++
++async def test_humidifier_without_modes(
++    hass: HomeAssistant,
++    mock_client: APIClient,
++    mock_generic_device_entry: MockGenericDeviceEntryType,
++) -> None:
++    """Do not advertise modes when the device has none."""
++    await mock_generic_device_entry(
++        mock_client=mock_client,
++        entity_info=[HumidifierInfo(object_id="mist", key=1, name="Mist")],
++        states=[HumidifierState(key=1, on=False)],
++    )
++    state = hass.states.get("humidifier.test_mist")
++    assert state is not None
++    assert state.state == "off"
++    assert not state.attributes["supported_features"] & HumidifierEntityFeature.MODES
++    assert "available_modes" not in state.attributes
++
++
++@pytest.mark.parametrize(
++    ("device_class", "on", "active", "expected_class", "expected_action"),
++    [
++        ("humidifier", True, True, "humidifier", "humidifying"),
++        ("dehumidifier", True, True, "dehumidifier", "drying"),
++        ("humidifier", True, False, "humidifier", "idle"),
++        ("humidifier", False, True, "humidifier", "off"),
++        ("unknown", True, True, None, None),
++        ("", True, True, None, None),
++    ],
++)
++async def test_device_class_and_action(
++    hass: HomeAssistant,
++    mock_client: APIClient,
++    mock_generic_device_entry: MockGenericDeviceEntryType,
++    device_class: str,
++    on: bool,
++    active: bool,
++    expected_class: str | None,
++    expected_action: str | None,
++) -> None:
++    """Expose action only when the device class identifies its meaning."""
++    await mock_generic_device_entry(
++        mock_client=mock_client,
++        entity_info=[
++            HumidifierInfo(
++                object_id="mist", key=1, name="Mist", device_class=device_class
++            )
++        ],
++        states=[HumidifierState(key=1, on=on, active=active)],
++    )
++    state = hass.states.get("humidifier.test_mist")
++    assert state is not None
++    assert state.attributes.get("device_class") == expected_class
++    assert state.attributes.get("action") == expected_action
++
++
++async def test_unknown_humidity_and_mode(
++    hass: HomeAssistant,
++    mock_client: APIClient,
++    mock_generic_device_entry: MockGenericDeviceEntryType,
++) -> None:
++    """Non-finite humidity values and empty modes are unknown, not numbers."""
++    await mock_generic_device_entry(
++        mock_client=mock_client,
++        entity_info=[
++            HumidifierInfo(
++                object_id="mist", key=1, name="Mist", supported_modes=["auto"]
++            )
++        ],
++        states=[
++            HumidifierState(
++                key=1,
++                on=True,
++                current_humidity=float("nan"),
++                target_humidity=float("inf"),
++            )
++        ],
++    )
++    state = hass.states.get("humidifier.test_mist")
++    assert state is not None
++    assert "current_humidity" not in state.attributes
++    assert "humidity" not in state.attributes
++    assert state.attributes["mode"] is None
++
++
++async def test_before_first_state(
++    hass: HomeAssistant,
++    mock_client: APIClient,
++    mock_generic_device_entry: MockGenericDeviceEntryType,
++) -> None:
++    """A newly discovered entity has no reported state or action."""
++    await mock_generic_device_entry(
++        mock_client=mock_client,
++        entity_info=[
++            HumidifierInfo(
++                object_id="mist", key=1, name="Mist", device_class="humidifier"
++            )
++        ],
++        states=[],
++    )
++    state = hass.states.get("humidifier.test_mist")
++    assert state is not None
++    assert state.state == "unknown"
++    assert "action" not in state.attributes
++
++
++@pytest.mark.parametrize(
++    ("step", "expected"),
++    [
++        (0.5, 0.5),
++        (1.0, 1.0),
++        (5.0, 5.0),
++        (0.0, None),
++        (-1.0, None),
++        (float("nan"), None),
++        (float("inf"), None),
++    ],
++)
++async def test_target_humidity_step(
++    hass: HomeAssistant,
++    mock_client: APIClient,
++    mock_generic_device_entry: MockGenericDeviceEntryType,
++    step: float,
++    expected: float | None,
++) -> None:
++    """Expose valid device resolution; omit absent or invalid resolution."""
++    await mock_generic_device_entry(
++        mock_client=mock_client,
++        entity_info=[
++            HumidifierInfo(object_id="mist", key=1, name="Mist", humidity_step=step)
++        ],
++        states=[HumidifierState(key=1)],
++    )
++    state = hass.states.get("humidifier.test_mist")
++    assert state is not None
++    assert state.attributes.get("target_humidity_step") == expected
+diff --git a/tests/components/esphome/test_humidifier_integer_contract.py b/tests/components/esphome/test_humidifier_integer_contract.py
+new file mode 100644
+index 00000000..372ec855
+--- /dev/null
++++ b/tests/components/esphome/test_humidifier_integer_contract.py
+@@ -0,0 +1,23 @@
++"""Exercise the unmodified HA service's integer coercion with ESPHome."""
++from aioesphomeapi import APIClient, HumidifierInfo, HumidifierState
++import pytest
++from homeassistant.const import TargetKey
++from homeassistant.core import HomeAssistant
++from .conftest import MockGenericDeviceEntryType
++
++
++@pytest.mark.parametrize(("requested", "forwarded"), [(35, 35), (35.5, 35)])
++async def test_humidity_service_integer_contract(
++    hass: HomeAssistant, mock_client: APIClient,
++    mock_generic_device_entry: MockGenericDeviceEntryType,
++    requested: float, forwarded: int,
++) -> None:
++    await mock_generic_device_entry(
++        mock_client=mock_client,
++        entity_info=[HumidifierInfo(object_id="mist", key=1, name="Mist", min_humidity=30, max_humidity=70, humidity_step=5)],
++        states=[HumidifierState(key=1, on=True, target_humidity=30)],
++    )
++    state = hass.states.get("humidifier.test_mist")
++    assert state.attributes["target_humidity_step"] == 5
++    await hass.services.async_call("humidifier", "set_humidity", {TargetKey.ENTITY_ID: "humidifier.test_mist", "humidity": requested}, blocking=True)
++    mock_client.humidifier_command.assert_called_once_with(key=1, device_id=0, target_humidity=forwarded)

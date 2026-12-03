@@ -1,0 +1,99 @@
+diff --git a/src/content/docs/components/humidifier/index.mdx b/src/content/docs/components/humidifier/index.mdx
+new file mode 100644
+index 0000000..4fe3b59
+--- /dev/null
++++ b/src/content/docs/components/humidifier/index.mdx
+@@ -0,0 +1,35 @@
++---
++title: "Humidifier Component"
++description: "Configuration of humidifier entities."
++---
++
++The humidifier component provides an experimental entity model for on/off state, current and target humidity,
++activity, and optional modes. A platform implements the entity; the base component alone does not control hardware.
++
++## Base Configuration
++
++```yaml
++humidifier:
++  - platform: template
++    name: "Virtual Humidifier"
++```
++
++### Configuration Variables
++
++- **name** (*Optional*, string): The entity name. At least one of **name** and **id** is required.
++- **id** (*Optional*, ID): The ID used to refer to the entity in code.
++- **min_humidity** (*Optional*, float): Minimum target humidity in percent. Defaults to `0`.
++- **max_humidity** (*Optional*, float): Maximum target humidity in percent. Defaults to `100`.
++- **humidity_step** (*Optional*, float): Target humidity increment in percent. Defaults to `1`.
++- **icon** (*Optional*, icon): The entity icon.
++- **internal** (*Optional*, boolean): Hide the entity from frontends. An entity with an ID but no name is internal by default.
++- **disabled_by_default** (*Optional*, boolean): Whether frontends should disable the entity by default.
++- **entity_category** (*Optional*, string): The entity category.
++
++The limits and step must be finite, with `0 <= min_humidity < max_humidity <= 100` and a positive step no larger
++than the range. The range must be evenly divisible by the step. Target values must lie on a step measured from
++`min_humidity`; invalid target or mode values cause the entire command to be rejected.
++
++## See Also
++
++- [Template Humidifier](/components/humidifier/template/)
+diff --git a/src/content/docs/components/humidifier/template.mdx b/src/content/docs/components/humidifier/template.mdx
+new file mode 100644
+index 0000000..f93ac9e
+--- /dev/null
++++ b/src/content/docs/components/humidifier/template.mdx
+@@ -0,0 +1,34 @@
++---
++title: "Template Humidifier"
++description: "Configure a virtual humidifier entity."
++---
++
++The `template` humidifier creates an experimental virtual entity. Commands update its in-memory model; this platform
++has no YAML control triggers, sensor binding, or hardware output. Configuring it alone does not operate a humidifier
++or measure humidity. It does not restore its model state after a restart.
++
++```yaml
++humidifier:
++  - platform: template
++    name: "Virtual Humidifier"
++    min_humidity: 30
++    max_humidity: 70
++    humidity_step: 2.5
++    modes:
++      - Silent
++      - Turbo
++```
++
++## Configuration Variables
++
++- **modes** (*Optional*, list of strings): Available mode names. Names must be non-empty and unique.
++  Defaults to an empty list. A mode command must exactly match a configured name.
++- All options from [Humidifier Component](/components/humidifier/#configuration-variables).
++
++The model starts off and inactive, with unknown current and target humidity and an empty mode. The configured
++modes do not select an initial mode. Current humidity and activity must be supplied by code; the template platform
++does not read a sensor or infer activity from the on/off state.
++
++## See Also
++
++- [Humidifier Component](/components/humidifier/)
+diff --git a/src/content/docs/components/index.mdx b/src/content/docs/components/index.mdx
+index 17a38ea..df4120f 100644
+--- a/src/content/docs/components/index.mdx
++++ b/src/content/docs/components/index.mdx
+@@ -945,6 +945,13 @@ Often known as "tag" or "card" readers within the community.
+   ["Tuya Fan", "/components/fan/tuya/", "tuya.png"],
+ ]} />
+ 
++## Humidifier Components
++
++<ImgTable items={[
++  ["Humidifier Core", "/components/humidifier/", "folder-open.svg", "dark-invert"],
++  ["Template Humidifier", "/components/humidifier/template/", "description.svg", "dark-invert"],
++]} />
++
+ ## Home Assistant Components
+ 
+ Components specifically for interacting with Home Assistant.

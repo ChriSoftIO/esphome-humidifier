@@ -1,0 +1,4052 @@
+diff --git a/esphome/components/api/api.proto b/esphome/components/api/api.proto
+index 7f9a430..04b9147 100644
+--- a/esphome/components/api/api.proto
++++ b/esphome/components/api/api.proto
+@@ -44,6 +44,7 @@ service APIConnection {
+   rpc time_command (TimeCommandRequest) returns (void) {}
+   rpc update_command (UpdateCommandRequest) returns (void) {}
+   rpc valve_command (ValveCommandRequest) returns (void) {}
++  rpc humidifier_command (HumidifierCommandRequest) returns (void) {}
+   rpc water_heater_command (WaterHeaterCommandRequest) returns (void) {}
+ 
+   rpc subscribe_bluetooth_le_advertisements(SubscribeBluetoothLEAdvertisementsRequest) returns (void) {}
+@@ -2664,6 +2665,56 @@ message EventResponse {
+   uint32 device_id = 3 [(field_ifdef) = "USE_DEVICES"];
+ }
+ 
++// Experimental IDs 165-167; not compatible with upstream allocations.
++message ListEntitiesHumidifierResponse {
++  option (id) = 165;
++  option (base_class) = "InfoResponseProtoMessage";
++  option (source) = SOURCE_SERVER;
++  option (ifdef) = "USE_HUMIDIFIER";
++  string object_id = 1 [deprecated=true];
++  fixed32 key = 2 [(force) = true];
++  string name = 3 [(max_data_length) = 120, (force) = true, (progmem) = true];
++  reserved 4;
++  string icon = 5 [(field_ifdef) = "USE_ENTITY_ICON", (max_data_length) = 63, (progmem) = true];
++  bool disabled_by_default = 6;
++  EntityCategory entity_category = 7;
++  string device_class = 8 [(max_data_length) = 47, (progmem) = true];
++  float min_humidity = 9;
++  float max_humidity = 10;
++  repeated string supported_modes = 11;
++  uint32 device_id = 12 [(field_ifdef) = "USE_DEVICES"];
++  float humidity_step = 13;
++}
++message HumidifierStateResponse {
++  option (id) = 166;
++  option (base_class) = "StateResponseProtoMessage";
++  option (source) = SOURCE_SERVER;
++  option (ifdef) = "USE_HUMIDIFIER";
++  option (no_delay) = true;
++  fixed32 key = 1 [(force) = true];
++  bool on = 2;
++  float current_humidity = 3;
++  float target_humidity = 4;
++  string mode = 5;
++  bool active = 6;
++  uint32 device_id = 7 [(field_ifdef) = "USE_DEVICES"];
++}
++message HumidifierCommandRequest {
++  option (id) = 167;
++  option (base_class) = "CommandProtoMessage";
++  option (source) = SOURCE_CLIENT;
++  option (ifdef) = "USE_HUMIDIFIER";
++  option (no_delay) = true;
++  fixed32 key = 1 [(force) = true];
++  bool has_on = 2;
++  bool on = 3;
++  bool has_target_humidity = 4;
++  float target_humidity = 5;
++  bool has_mode = 6;
++  string mode = 7;
++  uint32 device_id = 8 [(field_ifdef) = "USE_DEVICES"];
++}
++
+ // ==================== VALVE ====================
+ message ListEntitiesValveResponse {
+   option (id) = 109;
+diff --git a/esphome/components/api/api_connection.cpp b/esphome/components/api/api_connection.cpp
+index 4841968..2a5394f 100644
+--- a/esphome/components/api/api_connection.cpp
++++ b/esphome/components/api/api_connection.cpp
+@@ -1047,6 +1047,38 @@ void APIConnection::on_lock_command_request(const LockCommandRequest &msg) {
+ }
+ #endif
+ 
++#ifdef USE_HUMIDIFIER
++uint16_t APIConnection::try_send_humidifier_state(EntityBase *entity, APIConnection *conn, uint32_t remaining_size) {
++  auto *h = static_cast<humidifier::Humidifier *>(entity);
++  HumidifierStateResponse msg;
++  msg.on = h->is_on();
++  msg.active = h->is_active();
++  msg.current_humidity = h->current_humidity();
++  msg.target_humidity = h->target_humidity();
++  msg.mode = StringRef(h->mode().c_str(), h->mode().size());
++  return fill_and_encode_entity_state(h, msg, conn, remaining_size);
++}
++uint16_t APIConnection::try_send_humidifier_info(EntityBase *entity, APIConnection *conn, uint32_t remaining_size) {
++  auto *h = static_cast<humidifier::Humidifier *>(entity);
++  ListEntitiesHumidifierResponse msg;
++  msg.min_humidity = h->min_humidity();
++  msg.max_humidity = h->max_humidity();
++  msg.humidity_step = h->humidity_step();
++  msg.supported_modes = h->modes();
++  return fill_and_encode_entity_info_with_device_class(h, msg, msg.device_class, conn, remaining_size);
++}
++void APIConnection::on_humidifier_command_request(const HumidifierCommandRequest &msg) {
++  ENTITY_COMMAND_GET(humidifier::Humidifier, h, humidifier)
++  humidifier::HumidifierCommand command;
++  if (msg.has_on) command.on = msg.on;
++  if (msg.has_target_humidity) command.target_humidity = msg.target_humidity;
++  if (msg.has_mode) command.mode = msg.mode;
++  if (!h->apply(command)) {
++    ESP_LOGW(TAG, "Rejected invalid humidifier command for key %" PRIu32, msg.key);
++  }
++}
++#endif
++
+ #ifdef USE_VALVE
+ uint16_t APIConnection::try_send_valve_state(EntityBase *entity, APIConnection *conn, uint32_t remaining_size) {
+   auto *valve = static_cast<valve::Valve *>(entity);
+@@ -2719,6 +2751,9 @@ uint16_t APIConnection::dispatch_message_(const DeferredBatch::BatchItem &item,
+ #ifdef USE_LOCK
+     CASE_STATE_INFO(lock, LockStateResponse, ListEntitiesLockResponse)
+ #endif
++#ifdef USE_HUMIDIFIER
++    CASE_STATE_INFO(humidifier, HumidifierStateResponse, ListEntitiesHumidifierResponse)
++#endif
+ #ifdef USE_VALVE
+     CASE_STATE_INFO(valve, ValveStateResponse, ListEntitiesValveResponse)
+ #endif
+diff --git a/esphome/components/api/api_connection.h b/esphome/components/api/api_connection.h
+index ac26c90..47e645c 100644
+--- a/esphome/components/api/api_connection.h
++++ b/esphome/components/api/api_connection.h
+@@ -150,6 +150,9 @@ class APIConnection final : public APIServerConnectionBase {
+ #ifdef USE_LOCK
+   void on_lock_command_request(const LockCommandRequest &msg);
+ #endif
++#ifdef USE_HUMIDIFIER
++  void on_humidifier_command_request(const HumidifierCommandRequest &msg);
++#endif
+ #ifdef USE_VALVE
+   void on_valve_command_request(const ValveCommandRequest &msg);
+ #endif
+@@ -552,6 +555,10 @@ class APIConnection final : public APIServerConnectionBase {
+   static uint16_t try_send_lock_state(EntityBase *entity, APIConnection *conn, uint32_t remaining_size);
+   static uint16_t try_send_lock_info(EntityBase *entity, APIConnection *conn, uint32_t remaining_size);
+ #endif
++#ifdef USE_HUMIDIFIER
++  static uint16_t try_send_humidifier_state(EntityBase *entity, APIConnection *conn, uint32_t remaining_size);
++  static uint16_t try_send_humidifier_info(EntityBase *entity, APIConnection *conn, uint32_t remaining_size);
++#endif
+ #ifdef USE_VALVE
+   static uint16_t try_send_valve_state(EntityBase *entity, APIConnection *conn, uint32_t remaining_size);
+   static uint16_t try_send_valve_info(EntityBase *entity, APIConnection *conn, uint32_t remaining_size);
+diff --git a/esphome/components/api/api_pb2.cpp b/esphome/components/api/api_pb2.cpp
+index 1fa15f7..88d48fd 100644
+--- a/esphome/components/api/api_pb2.cpp
++++ b/esphome/components/api/api_pb2.cpp
+@@ -1,12 +1,14 @@
+ // This file was automatically generated with a tool.
+ // See script/api_protobuf/api_protobuf.py
+-#include "api_pb2.h"
+-#include "esphome/core/log.h"
+-#include "esphome/core/helpers.h"
+-#include <cstring>
++    #include "api_pb2.h"
++    #include "esphome/core/log.h"
++    #include "esphome/core/helpers.h"
++    #include <cstring>
+ 
+ namespace esphome::api {
+ 
++
++
+ void HelloRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<HelloRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+@@ -498,8 +500,7 @@ uint32_t CrashReportResponse::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_BINARY_SENSOR
+-uint8_t *ListEntitiesBinarySensorResponse::encode_msg(const void *self,
+-                                                      uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesBinarySensorResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesBinarySensorResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+   pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
+@@ -1131,8 +1132,7 @@ void SwitchCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t
+ }
+ #endif
+ #ifdef USE_TEXT_SENSOR
+-uint8_t *ListEntitiesTextSensorResponse::encode_msg(const void *self,
+-                                                    uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesTextSensorResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesTextSensorResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+   pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
+@@ -1217,8 +1217,7 @@ uint32_t SubscribeLogsResponse::calc_size_msg(const void *self) {
+   return size;
+ }
+ #ifdef USE_API_NOISE
+-void NoiseEncryptionSetKeyRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                proto_varint_value_t scalar) {
++void NoiseEncryptionSetKeyRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<NoiseEncryptionSetKeyRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -1230,8 +1229,7 @@ void NoiseEncryptionSetKeyRequest::decode_field(void *self, uint32_t tag, const
+       break;
+   }
+ }
+-uint8_t *NoiseEncryptionSetKeyResponse::encode_msg(const void *self,
+-                                                   uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *NoiseEncryptionSetKeyResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const NoiseEncryptionSetKeyResponse *>(self);
+   pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.success);
+   return pos;
+@@ -1314,8 +1312,7 @@ uint32_t HomeassistantActionRequest::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_API_HOMEASSISTANT_ACTION_RESPONSES
+-void HomeassistantActionResponse::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                               proto_varint_value_t scalar) {
++void HomeassistantActionResponse::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<HomeassistantActionResponse *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -1340,8 +1337,7 @@ void HomeassistantActionResponse::decode_field(void *self, uint32_t tag, const u
+ }
+ #endif
+ #ifdef USE_API_HOMEASSISTANT_STATES
+-uint8_t *SubscribeHomeAssistantStateResponse::encode_msg(const void *self,
+-                                                         uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *SubscribeHomeAssistantStateResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const SubscribeHomeAssistantStateResponse *>(self);
+   pos = ProtoEncode::encode_string(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.entity_id);
+   pos = ProtoEncode::encode_string(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.attribute);
+@@ -1356,8 +1352,7 @@ uint32_t SubscribeHomeAssistantStateResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_bool(1, msg.once);
+   return size;
+ }
+-void HomeAssistantStateResponse::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                              proto_varint_value_t scalar) {
++void HomeAssistantStateResponse::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<HomeAssistantStateResponse *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -1437,8 +1432,7 @@ void GetTimeResponse::decode_field(void *self, uint32_t tag, const uint8_t *data
+   }
+ }
+ #ifdef USE_API_USER_DEFINED_ACTIONS
+-uint8_t *ListEntitiesServicesArgument::encode_msg(const void *self,
+-                                                  uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesServicesArgument::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesServicesArgument *>(self);
+   pos = ProtoEncode::encode_progmem_string(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.name);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 2, static_cast<uint32_t>(msg.type));
+@@ -1475,8 +1469,7 @@ uint32_t ListEntitiesServicesArgument::calc_size_msg(const void *self) {
+ #endif
+   return size;
+ }
+-uint8_t *ListEntitiesServicesResponse::encode_msg(const void *self,
+-                                                  uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesServicesResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesServicesResponse *>(self);
+   pos = ProtoEncode::encode_progmem_string(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.name);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+@@ -1908,8 +1901,7 @@ void ClimateCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t
+ }
+ #endif
+ #ifdef USE_WATER_HEATER
+-uint8_t *ListEntitiesWaterHeaterResponse::encode_msg(const void *self,
+-                                                     uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesWaterHeaterResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesWaterHeaterResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+   pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
+@@ -1999,8 +1991,7 @@ uint32_t WaterHeaterStateResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_bool(1, msg.missing_state);
+   return size;
+ }
+-void WaterHeaterCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                             proto_varint_value_t scalar) {
++void WaterHeaterCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<WaterHeaterCommandRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2461,8 +2452,7 @@ uint32_t MediaPlayerSupportedFormat::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_uint32(1, msg.bitrate);
+   return size;
+ }
+-uint8_t *ListEntitiesMediaPlayerResponse::encode_msg(const void *self,
+-                                                     uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesMediaPlayerResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesMediaPlayerResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+   pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
+@@ -2526,8 +2516,7 @@ uint32_t MediaPlayerStateResponse::calc_size_msg(const void *self) {
+ #endif
+   return size;
+ }
+-void MediaPlayerCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                             proto_varint_value_t scalar) {
++void MediaPlayerCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<MediaPlayerCommandRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2569,8 +2558,7 @@ void MediaPlayerCommandRequest::decode_field(void *self, uint32_t tag, const uin
+ }
+ #endif
+ #ifdef USE_BLUETOOTH_PROXY
+-void SubscribeBluetoothLEAdvertisementsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                             proto_varint_value_t scalar) {
++void SubscribeBluetoothLEAdvertisementsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<SubscribeBluetoothLEAdvertisementsRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2582,26 +2570,25 @@ void SubscribeBluetoothLEAdvertisementsRequest::decode_field(void *self, uint32_
+   }
+ }
+ __attribute__((optimize("O2")))  // NOLINT(clang-diagnostic-unknown-attributes)
+-uint8_t *BluetoothLERawAdvertisementsResponse::encode_msg(const void *self,
+-                                                          uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothLERawAdvertisementsResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothLERawAdvertisementsResponse *>(self);
+   for (uint16_t i = 0; i < msg.advertisements_len; i++) {
+     auto &sub_msg = msg.advertisements[i];
+-    pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 10);
+-    uint8_t *len_pos = pos;
+-    pos = ProtoEncode::reserve_byte(pos PROTO_ENCODE_DEBUG_ARG);
+-    pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 8);
+-    pos = ProtoEncode::encode_varint_raw_48bit(pos PROTO_ENCODE_DEBUG_ARG, sub_msg.address);
+-    pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 16);
+-    pos = ProtoEncode::encode_varint_raw_short(pos PROTO_ENCODE_DEBUG_ARG, encode_zigzag32(sub_msg.rssi));
+-    if (sub_msg.address_type) {
+-      pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 24);
+-      pos = ProtoEncode::encode_varint_raw(pos PROTO_ENCODE_DEBUG_ARG, sub_msg.address_type);
+-    }
+-    pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 34);
+-    pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, static_cast<uint8_t>(sub_msg.data_len));
+-    pos = ProtoEncode::encode_raw(pos PROTO_ENCODE_DEBUG_ARG, sub_msg.data, sub_msg.data_len);
+-    *len_pos = static_cast<uint8_t>(pos - len_pos - 1);
++  pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 10);
++  uint8_t *len_pos = pos;
++  pos = ProtoEncode::reserve_byte(pos PROTO_ENCODE_DEBUG_ARG);
++  pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 8);
++  pos = ProtoEncode::encode_varint_raw_48bit(pos PROTO_ENCODE_DEBUG_ARG, sub_msg.address);
++  pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 16);
++  pos = ProtoEncode::encode_varint_raw_short(pos PROTO_ENCODE_DEBUG_ARG, encode_zigzag32(sub_msg.rssi));
++  if (sub_msg.address_type) {
++    pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 24);
++  pos = ProtoEncode::encode_varint_raw(pos PROTO_ENCODE_DEBUG_ARG, sub_msg.address_type);
++  }
++  pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, 34);
++  pos = ProtoEncode::write_raw_byte(pos PROTO_ENCODE_DEBUG_ARG, static_cast<uint8_t>(sub_msg.data_len));
++  pos = ProtoEncode::encode_raw(pos PROTO_ENCODE_DEBUG_ARG, sub_msg.data, sub_msg.data_len);
++  *len_pos = static_cast<uint8_t>(pos - len_pos - 1);
+   }
+   return pos;
+ }
+@@ -2641,8 +2628,7 @@ void BluetoothDeviceRequest::decode_field(void *self, uint32_t tag, const uint8_
+       break;
+   }
+ }
+-uint8_t *BluetoothDeviceConnectionResponse::encode_msg(const void *self,
+-                                                       uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothDeviceConnectionResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothDeviceConnectionResponse *>(self);
+   pos = ProtoEncode::encode_uint64(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.address);
+   pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.connected);
+@@ -2659,8 +2645,7 @@ uint32_t BluetoothDeviceConnectionResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_int32(1, msg.error);
+   return size;
+ }
+-void BluetoothGATTGetServicesRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                   proto_varint_value_t scalar) {
++void BluetoothGATTGetServicesRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<BluetoothGATTGetServicesRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2752,8 +2737,7 @@ uint32_t BluetoothGATTService::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_uint32(1, msg.short_uuid);
+   return size;
+ }
+-uint8_t *BluetoothGATTGetServicesResponse::encode_msg(const void *self,
+-                                                      uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothGATTGetServicesResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothGATTGetServicesResponse *>(self);
+   pos = ProtoEncode::encode_uint64(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.address);
+   for (auto &it : msg.services) {
+@@ -2772,8 +2756,7 @@ uint32_t BluetoothGATTGetServicesResponse::calc_size_msg(const void *self) {
+   }
+   return size;
+ }
+-uint8_t *BluetoothGATTGetServicesDoneResponse::encode_msg(const void *self,
+-                                                          uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothGATTGetServicesDoneResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothGATTGetServicesDoneResponse *>(self);
+   pos = ProtoEncode::encode_uint64(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.address);
+   return pos;
+@@ -2784,8 +2767,7 @@ uint32_t BluetoothGATTGetServicesDoneResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_uint64(1, msg.address);
+   return size;
+ }
+-void BluetoothGATTReadRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                            proto_varint_value_t scalar) {
++void BluetoothGATTReadRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<BluetoothGATTReadRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2814,8 +2796,7 @@ uint32_t BluetoothGATTReadResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_length(1, msg.data_len_);
+   return size;
+ }
+-void BluetoothGATTWriteRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                             proto_varint_value_t scalar) {
++void BluetoothGATTWriteRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<BluetoothGATTWriteRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2836,8 +2817,7 @@ void BluetoothGATTWriteRequest::decode_field(void *self, uint32_t tag, const uin
+       break;
+   }
+ }
+-void BluetoothGATTReadDescriptorRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                      proto_varint_value_t scalar) {
++void BluetoothGATTReadDescriptorRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<BluetoothGATTReadDescriptorRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2851,8 +2831,7 @@ void BluetoothGATTReadDescriptorRequest::decode_field(void *self, uint32_t tag,
+       break;
+   }
+ }
+-void BluetoothGATTWriteDescriptorRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                       proto_varint_value_t scalar) {
++void BluetoothGATTWriteDescriptorRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<BluetoothGATTWriteDescriptorRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2870,8 +2849,7 @@ void BluetoothGATTWriteDescriptorRequest::decode_field(void *self, uint32_t tag,
+       break;
+   }
+ }
+-void BluetoothGATTNotifyRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                              proto_varint_value_t scalar) {
++void BluetoothGATTNotifyRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<BluetoothGATTNotifyRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -2888,8 +2866,7 @@ void BluetoothGATTNotifyRequest::decode_field(void *self, uint32_t tag, const ui
+       break;
+   }
+ }
+-uint8_t *BluetoothGATTNotifyDataResponse::encode_msg(const void *self,
+-                                                     uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothGATTNotifyDataResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothGATTNotifyDataResponse *>(self);
+   pos = ProtoEncode::encode_uint64(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.address);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.handle);
+@@ -2904,8 +2881,7 @@ uint32_t BluetoothGATTNotifyDataResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_length(1, msg.data_len_);
+   return size;
+ }
+-uint8_t *BluetoothConnectionsFreeResponse::encode_msg(const void *self,
+-                                                      uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothConnectionsFreeResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothConnectionsFreeResponse *>(self);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.free);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.limit);
+@@ -2969,8 +2945,7 @@ uint32_t BluetoothGATTNotifyResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_uint32(1, msg.handle);
+   return size;
+ }
+-uint8_t *BluetoothDevicePairingResponse::encode_msg(const void *self,
+-                                                    uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothDevicePairingResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothDevicePairingResponse *>(self);
+   pos = ProtoEncode::encode_uint64(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.address);
+   pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.paired);
+@@ -2985,8 +2960,7 @@ uint32_t BluetoothDevicePairingResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_int32(1, msg.error);
+   return size;
+ }
+-uint8_t *BluetoothDeviceUnpairingResponse::encode_msg(const void *self,
+-                                                      uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothDeviceUnpairingResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothDeviceUnpairingResponse *>(self);
+   pos = ProtoEncode::encode_uint64(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.address);
+   pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.success);
+@@ -3001,8 +2975,7 @@ uint32_t BluetoothDeviceUnpairingResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_int32(1, msg.error);
+   return size;
+ }
+-uint8_t *BluetoothDeviceClearCacheResponse::encode_msg(const void *self,
+-                                                       uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothDeviceClearCacheResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothDeviceClearCacheResponse *>(self);
+   pos = ProtoEncode::encode_uint64(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.address);
+   pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.success);
+@@ -3019,8 +2992,7 @@ uint32_t BluetoothDeviceClearCacheResponse::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_BLUETOOTH_PROXY
+-uint8_t *BluetoothScannerStateResponse::encode_msg(const void *self,
+-                                                   uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothScannerStateResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothScannerStateResponse *>(self);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 1, static_cast<uint32_t>(msg.state));
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 2, static_cast<uint32_t>(msg.mode));
+@@ -3035,8 +3007,7 @@ uint32_t BluetoothScannerStateResponse::calc_size_msg(const void *self) {
+   size += msg.configured_mode ? 2 : 0;
+   return size;
+ }
+-void BluetoothScannerSetModeRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                  proto_varint_value_t scalar) {
++void BluetoothScannerSetModeRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<BluetoothScannerSetModeRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3049,8 +3020,7 @@ void BluetoothScannerSetModeRequest::decode_field(void *self, uint32_t tag, cons
+ }
+ #endif
+ #ifdef USE_VOICE_ASSISTANT
+-void SubscribeVoiceAssistantRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                  proto_varint_value_t scalar) {
++void SubscribeVoiceAssistantRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<SubscribeVoiceAssistantRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3142,8 +3112,7 @@ void VoiceAssistantEventData::decode_field(void *self, uint32_t tag, const uint8
+       break;
+   }
+ }
+-void VoiceAssistantEventResponse::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                               proto_varint_value_t scalar) {
++void VoiceAssistantEventResponse::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<VoiceAssistantEventResponse *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3192,8 +3161,7 @@ uint32_t VoiceAssistantAudio::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_length(1, msg.data2_len);
+   return size;
+ }
+-void VoiceAssistantTimerEventResponse::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                    proto_varint_value_t scalar) {
++void VoiceAssistantTimerEventResponse::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<VoiceAssistantTimerEventResponse *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3219,8 +3187,7 @@ void VoiceAssistantTimerEventResponse::decode_field(void *self, uint32_t tag, co
+       break;
+   }
+ }
+-void VoiceAssistantAnnounceRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                 proto_varint_value_t scalar) {
++void VoiceAssistantAnnounceRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<VoiceAssistantAnnounceRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3240,8 +3207,7 @@ void VoiceAssistantAnnounceRequest::decode_field(void *self, uint32_t tag, const
+       break;
+   }
+ }
+-uint8_t *VoiceAssistantAnnounceFinished::encode_msg(const void *self,
+-                                                    uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *VoiceAssistantAnnounceFinished::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const VoiceAssistantAnnounceFinished *>(self);
+   pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.success);
+   return pos;
+@@ -3273,8 +3239,7 @@ uint32_t VoiceAssistantWakeWord::calc_size_msg(const void *self) {
+   }
+   return size;
+ }
+-void VoiceAssistantExternalWakeWord::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                  proto_varint_value_t scalar) {
++void VoiceAssistantExternalWakeWord::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<VoiceAssistantExternalWakeWord *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3303,8 +3268,7 @@ void VoiceAssistantExternalWakeWord::decode_field(void *self, uint32_t tag, cons
+       break;
+   }
+ }
+-void VoiceAssistantConfigurationRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                      proto_varint_value_t scalar) {
++void VoiceAssistantConfigurationRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<VoiceAssistantConfigurationRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3316,8 +3280,7 @@ void VoiceAssistantConfigurationRequest::decode_field(void *self, uint32_t tag,
+       break;
+   }
+ }
+-uint8_t *VoiceAssistantConfigurationResponse::encode_msg(const void *self,
+-                                                         uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *VoiceAssistantConfigurationResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const VoiceAssistantConfigurationResponse *>(self);
+   for (auto &it : msg.available_wake_words) {
+     pos = ProtoEncode::encode_sub_message(pos PROTO_ENCODE_DEBUG_ARG, 1, it);
+@@ -3344,8 +3307,7 @@ uint32_t VoiceAssistantConfigurationResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_uint32(1, msg.max_active_wake_words);
+   return size;
+ }
+-void VoiceAssistantSetConfiguration::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                  proto_varint_value_t scalar) {
++void VoiceAssistantSetConfiguration::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<VoiceAssistantSetConfiguration *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3358,8 +3320,7 @@ void VoiceAssistantSetConfiguration::decode_field(void *self, uint32_t tag, cons
+ }
+ #endif
+ #ifdef USE_ALARM_CONTROL_PANEL
+-uint8_t *ListEntitiesAlarmControlPanelResponse::encode_msg(const void *self,
+-                                                           uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesAlarmControlPanelResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesAlarmControlPanelResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+   pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
+@@ -3394,8 +3355,7 @@ uint32_t ListEntitiesAlarmControlPanelResponse::calc_size_msg(const void *self)
+ #endif
+   return size;
+ }
+-uint8_t *AlarmControlPanelStateResponse::encode_msg(const void *self,
+-                                                    uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *AlarmControlPanelStateResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const AlarmControlPanelStateResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 13, msg.key);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 2, static_cast<uint32_t>(msg.state));
+@@ -3414,8 +3374,7 @@ uint32_t AlarmControlPanelStateResponse::calc_size_msg(const void *self) {
+ #endif
+   return size;
+ }
+-void AlarmControlPanelCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                   proto_varint_value_t scalar) {
++void AlarmControlPanelCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<AlarmControlPanelCommandRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -3739,6 +3698,124 @@ uint32_t EventResponse::calc_size_msg(const void *self) {
+   return size;
+ }
+ #endif
++#ifdef USE_HUMIDIFIER
++uint8_t *ListEntitiesHumidifierResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++  const auto &msg = *static_cast<const ListEntitiesHumidifierResponse *>(self);
++  pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
++  pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
++#ifdef USE_ENTITY_ICON
++  pos = ProtoEncode::encode_progmem_string(pos PROTO_ENCODE_DEBUG_ARG, 5, msg.icon);
++#endif
++  pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 6, msg.disabled_by_default);
++  pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 7, static_cast<uint32_t>(msg.entity_category));
++  pos = ProtoEncode::encode_progmem_string(pos PROTO_ENCODE_DEBUG_ARG, 8, msg.device_class);
++  if (uint32_t raw = float_to_raw(msg.min_humidity); raw != 0) [[likely]] {
++    pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 77, raw);
++  }
++  if (uint32_t raw = float_to_raw(msg.max_humidity); raw != 0) [[likely]] {
++    pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 85, raw);
++  }
++  for (auto &it : msg.supported_modes) {
++    pos = ProtoEncode::encode_string_force(pos PROTO_ENCODE_DEBUG_ARG, 11, it);
++  }
++#ifdef USE_DEVICES
++  pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 12, msg.device_id);
++#endif
++  if (uint32_t raw = float_to_raw(msg.humidity_step); raw != 0) [[likely]] {
++    pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 109, raw);
++  }
++  return pos;
++}
++uint32_t ListEntitiesHumidifierResponse::calc_size_msg(const void *self) {
++  const auto &msg = *static_cast<const ListEntitiesHumidifierResponse *>(self);
++  uint32_t size = 0;
++  size += 5;
++  size += 2 + msg.name.size();
++#ifdef USE_ENTITY_ICON
++  size += !msg.icon.empty() ? 2 + msg.icon.size() : 0;
++#endif
++  size += ProtoSize::calc_bool(1, msg.disabled_by_default);
++  size += msg.entity_category ? 2 : 0;
++  size += !msg.device_class.empty() ? 2 + msg.device_class.size() : 0;
++  size += ProtoSize::calc_float(1, msg.min_humidity);
++  size += ProtoSize::calc_float(1, msg.max_humidity);
++  if (!msg.supported_modes.empty()) {
++    for (const auto &it : msg.supported_modes) {
++      size += ProtoSize::calc_length_force(1, it.size());
++    }
++  }
++#ifdef USE_DEVICES
++  size += ProtoSize::calc_uint32(1, msg.device_id);
++#endif
++  size += ProtoSize::calc_float(1, msg.humidity_step);
++  return size;
++}
++uint8_t *HumidifierStateResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++  const auto &msg = *static_cast<const HumidifierStateResponse *>(self);
++  pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 13, msg.key);
++  pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.on);
++  if (uint32_t raw = float_to_raw(msg.current_humidity); raw != 0) [[likely]] {
++    pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 29, raw);
++  }
++  if (uint32_t raw = float_to_raw(msg.target_humidity); raw != 0) [[likely]] {
++    pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 37, raw);
++  }
++  pos = ProtoEncode::encode_string(pos PROTO_ENCODE_DEBUG_ARG, 5, msg.mode);
++  pos = ProtoEncode::encode_bool(pos PROTO_ENCODE_DEBUG_ARG, 6, msg.active);
++#ifdef USE_DEVICES
++  pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 7, msg.device_id);
++#endif
++  return pos;
++}
++uint32_t HumidifierStateResponse::calc_size_msg(const void *self) {
++  const auto &msg = *static_cast<const HumidifierStateResponse *>(self);
++  uint32_t size = 0;
++  size += 5;
++  size += ProtoSize::calc_bool(1, msg.on);
++  size += ProtoSize::calc_float(1, msg.current_humidity);
++  size += ProtoSize::calc_float(1, msg.target_humidity);
++  size += ProtoSize::calc_length(1, msg.mode.size());
++  size += ProtoSize::calc_bool(1, msg.active);
++#ifdef USE_DEVICES
++  size += ProtoSize::calc_uint32(1, msg.device_id);
++#endif
++  return size;
++}
++void HumidifierCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
++  auto &msg = *static_cast<HumidifierCommandRequest *>(self);
++  const ProtoFieldValue value(data, scalar);
++  switch (tag) {
++    case proto_tag(1, WIRE_TYPE_FIXED32):
++      msg.key = value.as_fixed32();
++      break;
++    case proto_tag(2, WIRE_TYPE_VARINT):
++      msg.has_on = value.as_bool();
++      break;
++    case proto_tag(3, WIRE_TYPE_VARINT):
++      msg.on = value.as_bool();
++      break;
++    case proto_tag(4, WIRE_TYPE_VARINT):
++      msg.has_target_humidity = value.as_bool();
++      break;
++    case proto_tag(5, WIRE_TYPE_FIXED32):
++      msg.target_humidity = value.as_float();
++      break;
++    case proto_tag(6, WIRE_TYPE_VARINT):
++      msg.has_mode = value.as_bool();
++      break;
++    case proto_tag(7, WIRE_TYPE_LENGTH_DELIMITED):
++      msg.mode = StringRef(value.data(), value.size());
++      break;
++#ifdef USE_DEVICES
++    case proto_tag(8, WIRE_TYPE_VARINT):
++      msg.device_id = value.as_varint();
++      break;
++#endif
++    default:
++      break;
++  }
++}
++#endif
+ #ifdef USE_VALVE
+ uint8_t *ListEntitiesValveResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesValveResponse *>(self);
+@@ -3827,8 +3904,7 @@ void ValveCommandRequest::decode_field(void *self, uint32_t tag, const uint8_t *
+ }
+ #endif
+ #ifdef USE_DATETIME_DATETIME
+-uint8_t *ListEntitiesDateTimeResponse::encode_msg(const void *self,
+-                                                  uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesDateTimeResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesDateTimeResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+   pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
+@@ -4058,8 +4134,7 @@ uint32_t ZWaveProxyRequestResponse::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_INFRARED
+-uint8_t *ListEntitiesInfraredResponse::encode_msg(const void *self,
+-                                                  uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesInfraredResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesInfraredResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+   pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
+@@ -4094,8 +4169,7 @@ uint32_t ListEntitiesInfraredResponse::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_IR_RF
+-void InfraredRFTransmitRawTimingsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                       proto_varint_value_t scalar) {
++void InfraredRFTransmitRawTimingsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<InfraredRFTransmitRawTimingsRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -4153,8 +4227,7 @@ uint32_t InfraredRFReceiveEvent::calc_size_msg(const void *self) {
+   }
+   return size;
+ }
+-uint8_t *InfraredRFTransmitCompleteResponse::encode_msg(const void *self,
+-                                                        uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *InfraredRFTransmitCompleteResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const InfraredRFTransmitCompleteResponse *>(self);
+ #ifdef USE_DEVICES
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.device_id);
+@@ -4175,8 +4248,7 @@ uint32_t InfraredRFTransmitCompleteResponse::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_RADIO_FREQUENCY
+-uint8_t *ListEntitiesRadioFrequencyResponse::encode_msg(const void *self,
+-                                                        uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *ListEntitiesRadioFrequencyResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const ListEntitiesRadioFrequencyResponse *>(self);
+   pos = ProtoEncode::write_tag_and_fixed32(pos PROTO_ENCODE_DEBUG_ARG, 21, msg.key);
+   pos = ProtoEncode::encode_short_progmem_string_force(pos PROTO_ENCODE_DEBUG_ARG, 26, msg.name);
+@@ -4215,8 +4287,7 @@ uint32_t ListEntitiesRadioFrequencyResponse::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_SERIAL_PROXY
+-void SerialProxyConfigureRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                               proto_varint_value_t scalar) {
++void SerialProxyConfigureRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<SerialProxyConfigureRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -4272,8 +4343,7 @@ void SerialProxyWriteRequest::decode_field(void *self, uint32_t tag, const uint8
+       break;
+   }
+ }
+-void SerialProxySetModemPinsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                  proto_varint_value_t scalar) {
++void SerialProxySetModemPinsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<SerialProxySetModemPinsRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -4287,8 +4357,7 @@ void SerialProxySetModemPinsRequest::decode_field(void *self, uint32_t tag, cons
+       break;
+   }
+ }
+-void SerialProxyGetModemPinsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                  proto_varint_value_t scalar) {
++void SerialProxyGetModemPinsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<SerialProxyGetModemPinsRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -4299,8 +4368,7 @@ void SerialProxyGetModemPinsRequest::decode_field(void *self, uint32_t tag, cons
+       break;
+   }
+ }
+-uint8_t *SerialProxyGetModemPinsResponse::encode_msg(const void *self,
+-                                                     uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *SerialProxyGetModemPinsResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const SerialProxyGetModemPinsResponse *>(self);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.instance);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.line_states);
+@@ -4346,8 +4414,7 @@ uint32_t SerialProxyRequestResponse::calc_size_msg(const void *self) {
+   size += ProtoSize::calc_length(1, msg.error_message.size());
+   return size;
+ }
+-void SerialProxySetModeRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                             proto_varint_value_t scalar) {
++void SerialProxySetModeRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<SerialProxySetModeRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -4409,8 +4476,7 @@ uint32_t SerialProxyIdentity::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-void BluetoothSetConnectionParamsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data,
+-                                                       proto_varint_value_t scalar) {
++void BluetoothSetConnectionParamsRequest::decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar) {
+   auto &msg = *static_cast<BluetoothSetConnectionParamsRequest *>(self);
+   const ProtoFieldValue value(data, scalar);
+   switch (tag) {
+@@ -4433,8 +4499,7 @@ void BluetoothSetConnectionParamsRequest::decode_field(void *self, uint32_t tag,
+       break;
+   }
+ }
+-uint8_t *BluetoothSetConnectionParamsResponse::encode_msg(const void *self,
+-                                                          uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *BluetoothSetConnectionParamsResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const BluetoothSetConnectionParamsResponse *>(self);
+   pos = ProtoEncode::encode_uint64(pos PROTO_ENCODE_DEBUG_ARG, 1, msg.address);
+   pos = ProtoEncode::encode_int32(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.error);
+@@ -4449,8 +4514,7 @@ uint32_t BluetoothSetConnectionParamsResponse::calc_size_msg(const void *self) {
+ }
+ #endif
+ #ifdef USE_SENDSPIN
+-uint8_t *SendspinPairingTokenResponse::encode_msg(const void *self,
+-                                                  uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
++uint8_t *SendspinPairingTokenResponse::encode_msg(const void *self, uint8_t *__restrict__ pos PROTO_ENCODE_DEBUG_PARAM) {
+   const auto &msg = *static_cast<const SendspinPairingTokenResponse *>(self);
+   pos = ProtoEncode::encode_uint32(pos PROTO_ENCODE_DEBUG_ARG, 1, static_cast<uint32_t>(msg.status));
+   pos = ProtoEncode::encode_string(pos PROTO_ENCODE_DEBUG_ARG, 2, msg.token);
+@@ -4583,6 +4647,9 @@ static_assert(!std::is_polymorphic_v<DateCommandRequest>, "decodable messages ca
+ #ifdef USE_DATETIME_TIME
+ static_assert(!std::is_polymorphic_v<TimeCommandRequest>, "decodable messages carry no vtable");
+ #endif
++#ifdef USE_HUMIDIFIER
++static_assert(!std::is_polymorphic_v<HumidifierCommandRequest>, "decodable messages carry no vtable");
++#endif
+ #ifdef USE_VALVE
+ static_assert(!std::is_polymorphic_v<ValveCommandRequest>, "decodable messages carry no vtable");
+ #endif
+diff --git a/esphome/components/api/api_pb2.h b/esphome/components/api/api_pb2.h
+index 3e65632..7395061 100644
+--- a/esphome/components/api/api_pb2.h
++++ b/esphome/components/api/api_pb2.h
+@@ -858,7 +858,7 @@ class DeviceWizardResponse final : public ProtoMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("device_wizard_response"); }
+ #endif
+-  const uint8_t *data{nullptr};
++  const uint8_t* data{nullptr};
+   uint16_t data_len{0};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+   uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
+@@ -1084,7 +1084,7 @@ class ListEntitiesFanResponse final : public InfoResponseProtoMessage {
+   bool supports_speed{false};
+   bool supports_direction{false};
+   int32_t supported_speed_count{0};
+-  const ConstVector<const char *, true> *supported_preset_modes{};
++  const ConstVector<const char *, true>* supported_preset_modes{};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+   uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
+     return encode_msg(this, buffer.get_pos() PROTO_ENCODE_DEBUG_ARG);
+@@ -1157,10 +1157,10 @@ class ListEntitiesLightResponse final : public InfoResponseProtoMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("list_entities_light_response"); }
+ #endif
+-  const light::ColorModeMask *supported_color_modes{};
++  const light::ColorModeMask* supported_color_modes{};
+   float min_mireds{0.0f};
+   float max_mireds{0.0f};
+-  const light::LightEffectNames *effects{};
++  const light::LightEffectNames* effects{};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+   uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
+     return encode_msg(this, buffer.get_pos() PROTO_ENCODE_DEBUG_ARG);
+@@ -1427,9 +1427,9 @@ class SubscribeLogsResponse final : public ProtoMessage {
+   const LogString *message_name() const override { return LOG_STR("subscribe_logs_response"); }
+ #endif
+   enums::LogLevel level{};
+-  const uint8_t *message_ptr_{nullptr};
++  const uint8_t* message_ptr_{nullptr};
+   size_t message_len_{0};
+-  void set_message(const uint8_t *data, size_t len) {
++  void set_message(const uint8_t* data, size_t len) {
+     this->message_ptr_ = data;
+     this->message_len_ = len;
+   }
+@@ -1453,7 +1453,7 @@ class NoiseEncryptionSetKeyRequest final : public ProtoDecodableMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("noise_encryption_set_key_request"); }
+ #endif
+-  const uint8_t *key{nullptr};
++  const uint8_t* key{nullptr};
+   uint16_t key_len{0};
+   void decode(const uint8_t *buffer, size_t length) {
+     ProtoDecodableMessage::decode_fields(this, buffer, length, &decode_field);
+@@ -1549,7 +1549,7 @@ class HomeassistantActionResponse final : public ProtoDecodableMessage {
+   bool success{false};
+   StringRef error_message{};
+ #ifdef USE_API_HOMEASSISTANT_ACTION_RESPONSES_JSON
+-  const uint8_t *response_data{nullptr};
++  const uint8_t* response_data{nullptr};
+   uint16_t response_data_len{0};
+ #endif
+   void decode(const uint8_t *buffer, size_t length) {
+@@ -1784,7 +1784,7 @@ class ExecuteServiceResponse final : public ProtoMessage {
+   bool success{false};
+   StringRef error_message{nullptr, 0};  // null until set, encode only
+ #ifdef USE_API_USER_DEFINED_ACTION_RESPONSES_JSON
+-  const uint8_t *response_data{nullptr};
++  const uint8_t* response_data{nullptr};
+   uint16_t response_data_len{0};
+ #endif
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+@@ -1827,9 +1827,9 @@ class CameraImageResponse final : public StateResponseProtoMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("camera_image_response"); }
+ #endif
+-  const uint8_t *data_ptr_{nullptr};
++  const uint8_t* data_ptr_{nullptr};
+   size_t data_len_{0};
+-  void set_data(const uint8_t *data, size_t len) {
++  void set_data(const uint8_t* data, size_t len) {
+     this->data_ptr_ = data;
+     this->data_len_ = len;
+   }
+@@ -1876,16 +1876,16 @@ class ListEntitiesClimateResponse final : public InfoResponseProtoMessage {
+ #endif
+   bool supports_current_temperature{false};
+   bool supports_two_point_target_temperature{false};
+-  const climate::ClimateModeMask *supported_modes{};
++  const climate::ClimateModeMask* supported_modes{};
+   float visual_min_temperature{0.0f};
+   float visual_max_temperature{0.0f};
+   float visual_target_temperature_step{0.0f};
+   bool supports_action{false};
+-  const climate::ClimateFanModeMask *supported_fan_modes{};
+-  const climate::ClimateSwingModeMask *supported_swing_modes{};
+-  const ConstVector<const char *, true> *supported_custom_fan_modes{};
+-  const climate::ClimatePresetMask *supported_presets{};
+-  const ConstVector<const char *, true> *supported_custom_presets{};
++  const climate::ClimateFanModeMask* supported_fan_modes{};
++  const climate::ClimateSwingModeMask* supported_swing_modes{};
++  const ConstVector<const char *, true>* supported_custom_fan_modes{};
++  const climate::ClimatePresetMask* supported_presets{};
++  const ConstVector<const char *, true>* supported_custom_presets{};
+   float visual_current_temperature_step{0.0f};
+   bool supports_current_humidity{false};
+   bool supports_target_humidity{false};
+@@ -1987,7 +1987,7 @@ class ListEntitiesWaterHeaterResponse final : public InfoResponseProtoMessage {
+   float min_temperature{0.0f};
+   float max_temperature{0.0f};
+   float target_temperature_step{0.0f};
+-  const water_heater::WaterHeaterModeMask *supported_modes{};
++  const water_heater::WaterHeaterModeMask* supported_modes{};
+   uint32_t supported_features{0};
+   enums::TemperatureUnit temperature_unit{};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+@@ -2126,7 +2126,7 @@ class ListEntitiesSelectResponse final : public InfoResponseProtoMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("list_entities_select_response"); }
+ #endif
+-  const std::span<const char *const> *options{};
++  const std::span<const char *const>* options{};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+   uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
+     return encode_msg(this, buffer.get_pos() PROTO_ENCODE_DEBUG_ARG);
+@@ -2187,7 +2187,7 @@ class ListEntitiesSirenResponse final : public InfoResponseProtoMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("list_entities_siren_response"); }
+ #endif
+-  const FixedVector<const char *> *tones{};
++  const FixedVector<const char *>* tones{};
+   bool supports_duration{false};
+   bool supports_volume{false};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+@@ -2682,9 +2682,9 @@ class BluetoothGATTReadResponse final : public ProtoMessage {
+ #endif
+   uint64_t address{0};
+   uint32_t handle{0};
+-  const uint8_t *data_ptr_{nullptr};
++  const uint8_t* data_ptr_{nullptr};
+   size_t data_len_{0};
+-  void set_data(const uint8_t *data, size_t len) {
++  void set_data(const uint8_t* data, size_t len) {
+     this->data_ptr_ = data;
+     this->data_len_ = len;
+   }
+@@ -2710,7 +2710,7 @@ class BluetoothGATTWriteRequest final : public ProtoDecodableMessage {
+   uint64_t address{0};
+   uint32_t handle{0};
+   bool response{false};
+-  const uint8_t *data{nullptr};
++  const uint8_t* data{nullptr};
+   uint16_t data_len{0};
+   void decode(const uint8_t *buffer, size_t length) {
+     ProtoDecodableMessage::decode_fields(this, buffer, length, &decode_field);
+@@ -2750,7 +2750,7 @@ class BluetoothGATTWriteDescriptorRequest final : public ProtoDecodableMessage {
+ #endif
+   uint64_t address{0};
+   uint32_t handle{0};
+-  const uint8_t *data{nullptr};
++  const uint8_t* data{nullptr};
+   uint16_t data_len{0};
+   void decode(const uint8_t *buffer, size_t length) {
+     ProtoDecodableMessage::decode_fields(this, buffer, length, &decode_field);
+@@ -2791,9 +2791,9 @@ class BluetoothGATTNotifyDataResponse final : public ProtoMessage {
+ #endif
+   uint64_t address{0};
+   uint32_t handle{0};
+-  const uint8_t *data_ptr_{nullptr};
++  const uint8_t* data_ptr_{nullptr};
+   size_t data_len_{0};
+-  void set_data(const uint8_t *data, size_t len) {
++  void set_data(const uint8_t* data, size_t len) {
+     this->data_ptr_ = data;
+     this->data_len_ = len;
+   }
+@@ -3053,7 +3053,7 @@ class VoiceAssistantRequest final : public ProtoMessage {
+   uint32_t flags{0};
+   VoiceAssistantAudioSettings audio_settings{};
+   StringRef wake_word_phrase{nullptr, 0};  // null until set, encode only
+-  StringRef wake_word_id{nullptr, 0};      // null until set, encode only
++  StringRef wake_word_id{nullptr, 0};  // null until set, encode only
+   uint32_t wake_word_audio_bytes{0};
+   float wake_word_probability{0.0f};
+   float wake_word_probability_cutoff{0.0f};
+@@ -3129,10 +3129,10 @@ class VoiceAssistantAudio final : public ProtoDecodableMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("voice_assistant_audio"); }
+ #endif
+-  const uint8_t *data{nullptr};
++  const uint8_t* data{nullptr};
+   uint16_t data_len{0};
+   bool end{false};
+-  const uint8_t *data2{nullptr};
++  const uint8_t* data2{nullptr};
+   uint16_t data2_len{0};
+   void decode(const uint8_t *buffer, size_t length) {
+     ProtoDecodableMessage::decode_fields(this, buffer, length, &decode_field);
+@@ -3216,7 +3216,7 @@ class VoiceAssistantAnnounceFinished final : public ProtoMessage {
+ };
+ class VoiceAssistantWakeWord final : public ProtoMessage {
+  public:
+-  StringRef id{nullptr, 0};         // null until set, encode only
++  StringRef id{nullptr, 0};  // null until set, encode only
+   StringRef wake_word{nullptr, 0};  // null until set, encode only
+   std::vector<std::string> trained_languages{};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+@@ -3276,7 +3276,7 @@ class VoiceAssistantConfigurationResponse final : public ProtoMessage {
+   const LogString *message_name() const override { return LOG_STR("voice_assistant_configuration_response"); }
+ #endif
+   std::vector<VoiceAssistantWakeWord> available_wake_words{};
+-  const std::vector<std::string> *active_wake_words{};
++  const std::vector<std::string>* active_wake_words{};
+   uint32_t max_active_wake_words{0};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+   uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
+@@ -3573,7 +3573,7 @@ class ListEntitiesEventResponse final : public InfoResponseProtoMessage {
+   const LogString *message_name() const override { return LOG_STR("list_entities_event_response"); }
+ #endif
+   ProgmemStringRef device_class{};
+-  const ConstVector<const char *, true> *event_types{};
++  const ConstVector<const char *, true>* event_types{};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+   uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
+     return encode_msg(this, buffer.get_pos() PROTO_ENCODE_DEBUG_ARG);
+@@ -3607,6 +3607,79 @@ class EventResponse final : public StateResponseProtoMessage {
+  protected:
+ };
+ #endif
++#ifdef USE_HUMIDIFIER
++class ListEntitiesHumidifierResponse final : public InfoResponseProtoMessage {
++ public:
++  static constexpr uint16_t MESSAGE_TYPE = 165;
++  static constexpr uint8_t ESTIMATED_SIZE = 73;
++#ifdef HAS_PROTO_MESSAGE_DUMP
++  const LogString *message_name() const override { return LOG_STR("list_entities_humidifier_response"); }
++#endif
++  ProgmemStringRef device_class{};
++  float min_humidity{0.0f};
++  float max_humidity{0.0f};
++  std::vector<std::string> supported_modes{};
++  float humidity_step{0.0f};
++  static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
++  uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
++    return encode_msg(this, buffer.get_pos() PROTO_ENCODE_DEBUG_ARG);
++  }
++  static uint32_t calc_size_msg(const void *self);
++  uint32_t calculate_size() const { return calc_size_msg(this); }
++#ifdef HAS_PROTO_MESSAGE_DUMP
++  const char *dump_to(DumpBuffer &out) const override;
++#endif
++
++ protected:
++};
++class HumidifierStateResponse final : public StateResponseProtoMessage {
++ public:
++  static constexpr uint16_t MESSAGE_TYPE = 166;
++  static constexpr uint8_t ESTIMATED_SIZE = 32;
++#ifdef HAS_PROTO_MESSAGE_DUMP
++  const LogString *message_name() const override { return LOG_STR("humidifier_state_response"); }
++#endif
++  bool on{false};
++  float current_humidity{0.0f};
++  float target_humidity{0.0f};
++  StringRef mode{nullptr, 0};  // null until set, encode only
++  bool active{false};
++  static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
++  uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
++    return encode_msg(this, buffer.get_pos() PROTO_ENCODE_DEBUG_ARG);
++  }
++  static uint32_t calc_size_msg(const void *self);
++  uint32_t calculate_size() const { return calc_size_msg(this); }
++#ifdef HAS_PROTO_MESSAGE_DUMP
++  const char *dump_to(DumpBuffer &out) const override;
++#endif
++
++ protected:
++};
++class HumidifierCommandRequest final : public CommandProtoMessage {
++ public:
++  static constexpr uint16_t MESSAGE_TYPE = 167;
++  static constexpr uint8_t ESTIMATED_SIZE = 31;
++#ifdef HAS_PROTO_MESSAGE_DUMP
++  const LogString *message_name() const override { return LOG_STR("humidifier_command_request"); }
++#endif
++  bool has_on{false};
++  bool on{false};
++  bool has_target_humidity{false};
++  float target_humidity{0.0f};
++  bool has_mode{false};
++  StringRef mode{};
++  void decode(const uint8_t *buffer, size_t length) {
++    ProtoDecodableMessage::decode_fields(this, buffer, length, &decode_field);
++  }
++#ifdef HAS_PROTO_MESSAGE_DUMP
++  const char *dump_to(DumpBuffer &out) const override;
++#endif
++
++ protected:
++  static void decode_field(void *self, uint32_t tag, const uint8_t *data, proto_varint_value_t scalar);
++};
++#endif
+ #ifdef USE_VALVE
+ class ListEntitiesValveResponse final : public InfoResponseProtoMessage {
+  public:
+@@ -3766,10 +3839,10 @@ class UpdateStateResponse final : public StateResponseProtoMessage {
+   bool has_progress{false};
+   float progress{0.0f};
+   StringRef current_version{nullptr, 0};  // null until set, encode only
+-  StringRef latest_version{nullptr, 0};   // null until set, encode only
+-  StringRef title{nullptr, 0};            // null until set, encode only
++  StringRef latest_version{nullptr, 0};  // null until set, encode only
++  StringRef title{nullptr, 0};  // null until set, encode only
+   StringRef release_summary{nullptr, 0};  // null until set, encode only
+-  StringRef release_url{nullptr, 0};      // null until set, encode only
++  StringRef release_url{nullptr, 0};  // null until set, encode only
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+   uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
+     return encode_msg(this, buffer.get_pos() PROTO_ENCODE_DEBUG_ARG);
+@@ -3809,7 +3882,7 @@ class ZWaveProxyFrame final : public ProtoDecodableMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("z_wave_proxy_frame"); }
+ #endif
+-  const uint8_t *data{nullptr};
++  const uint8_t* data{nullptr};
+   uint16_t data_len{0};
+   void decode(const uint8_t *buffer, size_t length) {
+     ProtoDecodableMessage::decode_fields(this, buffer, length, &decode_field);
+@@ -3835,7 +3908,7 @@ class ZWaveProxyRequest final : public ProtoDecodableMessage {
+   const LogString *message_name() const override { return LOG_STR("z_wave_proxy_request"); }
+ #endif
+   enums::ZWaveProxyRequestType type{};
+-  const uint8_t *data{nullptr};
++  const uint8_t* data{nullptr};
+   uint16_t data_len{0};
+   void decode(const uint8_t *buffer, size_t length) {
+     ProtoDecodableMessage::decode_fields(this, buffer, length, &decode_field);
+@@ -3937,7 +4010,7 @@ class InfraredRFReceiveEvent final : public ProtoMessage {
+   uint32_t device_id{0};
+ #endif
+   uint32_t key{0};
+-  const std::span<const int32_t> *timings{};
++  const std::span<const int32_t>* timings{};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+   uint8_t *encode(ProtoWriteBuffer &buffer PROTO_ENCODE_DEBUG_PARAM) const {
+     return encode_msg(this, buffer.get_pos() PROTO_ENCODE_DEBUG_ARG);
+@@ -4032,9 +4105,9 @@ class SerialProxyDataReceived final : public ProtoMessage {
+   const LogString *message_name() const override { return LOG_STR("serial_proxy_data_received"); }
+ #endif
+   uint32_t instance{0};
+-  const uint8_t *data_ptr_{nullptr};
++  const uint8_t* data_ptr_{nullptr};
+   size_t data_len_{0};
+-  void set_data(const uint8_t *data, size_t len) {
++  void set_data(const uint8_t* data, size_t len) {
+     this->data_ptr_ = data;
+     this->data_len_ = len;
+   }
+@@ -4058,7 +4131,7 @@ class SerialProxyWriteRequest final : public ProtoDecodableMessage {
+   const LogString *message_name() const override { return LOG_STR("serial_proxy_write_request"); }
+ #endif
+   uint32_t instance{0};
+-  const uint8_t *data{nullptr};
++  const uint8_t* data{nullptr};
+   uint16_t data_len{0};
+   void decode(const uint8_t *buffer, size_t length) {
+     ProtoDecodableMessage::decode_fields(this, buffer, length, &decode_field);
+@@ -4221,8 +4294,8 @@ class SerialProxyIdentity final : public ProtoMessage {
+   uint32_t instance{0};
+   enums::SerialProxyIdentitySource source{};
+   uint32_t flags{0};
+-  StringRef manufacturer{nullptr, 0};   // null until set, encode only
+-  StringRef product{nullptr, 0};        // null until set, encode only
++  StringRef manufacturer{nullptr, 0};  // null until set, encode only
++  StringRef product{nullptr, 0};  // null until set, encode only
+   StringRef serial_number{nullptr, 0};  // null until set, encode only
+   UsbDeviceDescriptor usb{};
+   static uint8_t *encode_msg(const void *self, uint8_t *pos PROTO_ENCODE_DEBUG_PARAM);
+@@ -4314,7 +4387,7 @@ class GetYamlResponse final : public ProtoMessage {
+ #ifdef HAS_PROTO_MESSAGE_DUMP
+   const LogString *message_name() const override { return LOG_STR("get_yaml_response"); }
+ #endif
+-  const uint8_t *data{nullptr};
++  const uint8_t* data{nullptr};
+   uint16_t data_len{0};
+   bool done{false};
+   uint32_t total_size{0};
+diff --git a/esphome/components/api/api_pb2_dump.cpp b/esphome/components/api/api_pb2_dump.cpp
+index e87aa25..49143b3 100644
+--- a/esphome/components/api/api_pb2_dump.cpp
++++ b/esphome/components/api/api_pb2_dump.cpp
+@@ -476,8 +476,7 @@ template<> const char *proto_enum_to_string<enums::WaterHeaterMode>(enums::Water
+   }
+ }
+ #endif
+-template<>
+-const char *proto_enum_to_string<enums::WaterHeaterCommandHasField>(enums::WaterHeaterCommandHasField value) {
++template<> const char *proto_enum_to_string<enums::WaterHeaterCommandHasField>(enums::WaterHeaterCommandHasField value) {
+   switch (value) {
+     case enums::WATER_HEATER_COMMAND_HAS_NONE:
+       return ESPHOME_PSTR("WATER_HEATER_COMMAND_HAS_NONE");
+@@ -616,8 +615,7 @@ template<> const char *proto_enum_to_string<enums::MediaPlayerFormatPurpose>(enu
+ }
+ #endif
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-template<>
+-const char *proto_enum_to_string<enums::BluetoothDeviceRequestType>(enums::BluetoothDeviceRequestType value) {
++template<> const char *proto_enum_to_string<enums::BluetoothDeviceRequestType>(enums::BluetoothDeviceRequestType value) {
+   switch (value) {
+     case enums::BLUETOOTH_DEVICE_REQUEST_TYPE_CONNECT:
+       return ESPHOME_PSTR("BLUETOOTH_DEVICE_REQUEST_TYPE_CONNECT");
+@@ -668,8 +666,7 @@ template<> const char *proto_enum_to_string<enums::BluetoothScannerMode>(enums::
+   }
+ }
+ #endif
+-template<>
+-const char *proto_enum_to_string<enums::VoiceAssistantSubscribeFlag>(enums::VoiceAssistantSubscribeFlag value) {
++template<> const char *proto_enum_to_string<enums::VoiceAssistantSubscribeFlag>(enums::VoiceAssistantSubscribeFlag value) {
+   switch (value) {
+     case enums::VOICE_ASSISTANT_SUBSCRIBE_NONE:
+       return ESPHOME_PSTR("VOICE_ASSISTANT_SUBSCRIBE_NONE");
+@@ -776,8 +773,7 @@ template<> const char *proto_enum_to_string<enums::AlarmControlPanelState>(enums
+       return ESPHOME_PSTR("UNKNOWN");
+   }
+ }
+-template<>
+-const char *proto_enum_to_string<enums::AlarmControlPanelStateCommand>(enums::AlarmControlPanelStateCommand value) {
++template<> const char *proto_enum_to_string<enums::AlarmControlPanelStateCommand>(enums::AlarmControlPanelStateCommand value) {
+   switch (value) {
+     case enums::ALARM_CONTROL_PANEL_DISARM:
+       return ESPHOME_PSTR("ALARM_CONTROL_PANEL_DISARM");
+@@ -951,8 +947,7 @@ template<> const char *proto_enum_to_string<enums::SerialProxyIdentityFlag>(enum
+   }
+ }
+ #ifdef USE_SENDSPIN
+-template<>
+-const char *proto_enum_to_string<enums::SendspinPairingTokenStatus>(enums::SendspinPairingTokenStatus value) {
++template<> const char *proto_enum_to_string<enums::SendspinPairingTokenStatus>(enums::SendspinPairingTokenStatus value) {
+   switch (value) {
+     case enums::SENDSPIN_PAIRING_TOKEN_STATUS_NOT_READY:
+       return ESPHOME_PSTR("SENDSPIN_PAIRING_TOKEN_STATUS_NOT_READY");
+@@ -970,6 +965,7 @@ const char *proto_enum_to_string<enums::SendspinPairingTokenStatus>(enums::Sends
+ }
+ #endif
+ 
++
+ const char *HelloRequest::dump_to(DumpBuffer &out) const {
+   MessageDumpHelper helper(out, ESPHOME_PSTR("HelloRequest"));
+   dump_field(out, ESPHOME_PSTR("client_info"), this->client_info);
+@@ -2727,6 +2723,56 @@ const char *EventResponse::dump_to(DumpBuffer &out) const {
+   return out.c_str();
+ }
+ #endif
++#ifdef USE_HUMIDIFIER
++const char *ListEntitiesHumidifierResponse::dump_to(DumpBuffer &out) const {
++  MessageDumpHelper helper(out, ESPHOME_PSTR("ListEntitiesHumidifierResponse"));
++  dump_field(out, ESPHOME_PSTR("key"), this->key);
++  dump_progmem_string_field(out, ESPHOME_PSTR("name"), this->name);
++#ifdef USE_ENTITY_ICON
++  dump_progmem_string_field(out, ESPHOME_PSTR("icon"), this->icon);
++#endif
++  dump_field(out, ESPHOME_PSTR("disabled_by_default"), this->disabled_by_default);
++  dump_field(out, ESPHOME_PSTR("entity_category"), static_cast<enums::EntityCategory>(this->entity_category));
++  dump_progmem_string_field(out, ESPHOME_PSTR("device_class"), this->device_class);
++  dump_field(out, ESPHOME_PSTR("min_humidity"), this->min_humidity);
++  dump_field(out, ESPHOME_PSTR("max_humidity"), this->max_humidity);
++  for (const auto &it : this->supported_modes) {
++    dump_field(out, ESPHOME_PSTR("supported_modes"), it, 4);
++  }
++#ifdef USE_DEVICES
++  dump_field(out, ESPHOME_PSTR("device_id"), this->device_id);
++#endif
++  dump_field(out, ESPHOME_PSTR("humidity_step"), this->humidity_step);
++  return out.c_str();
++}
++const char *HumidifierStateResponse::dump_to(DumpBuffer &out) const {
++  MessageDumpHelper helper(out, ESPHOME_PSTR("HumidifierStateResponse"));
++  dump_field(out, ESPHOME_PSTR("key"), this->key);
++  dump_field(out, ESPHOME_PSTR("on"), this->on);
++  dump_field(out, ESPHOME_PSTR("current_humidity"), this->current_humidity);
++  dump_field(out, ESPHOME_PSTR("target_humidity"), this->target_humidity);
++  dump_field(out, ESPHOME_PSTR("mode"), this->mode);
++  dump_field(out, ESPHOME_PSTR("active"), this->active);
++#ifdef USE_DEVICES
++  dump_field(out, ESPHOME_PSTR("device_id"), this->device_id);
++#endif
++  return out.c_str();
++}
++const char *HumidifierCommandRequest::dump_to(DumpBuffer &out) const {
++  MessageDumpHelper helper(out, ESPHOME_PSTR("HumidifierCommandRequest"));
++  dump_field(out, ESPHOME_PSTR("key"), this->key);
++  dump_field(out, ESPHOME_PSTR("has_on"), this->has_on);
++  dump_field(out, ESPHOME_PSTR("on"), this->on);
++  dump_field(out, ESPHOME_PSTR("has_target_humidity"), this->has_target_humidity);
++  dump_field(out, ESPHOME_PSTR("target_humidity"), this->target_humidity);
++  dump_field(out, ESPHOME_PSTR("has_mode"), this->has_mode);
++  dump_field(out, ESPHOME_PSTR("mode"), this->mode);
++#ifdef USE_DEVICES
++  dump_field(out, ESPHOME_PSTR("device_id"), this->device_id);
++#endif
++  return out.c_str();
++}
++#endif
+ #ifdef USE_VALVE
+ const char *ListEntitiesValveResponse::dump_to(DumpBuffer &out) const {
+   MessageDumpHelper helper(out, ESPHOME_PSTR("ListEntitiesValveResponse"));
+diff --git a/esphome/components/api/api_pb2_service.cpp b/esphome/components/api/api_pb2_service.cpp
+index b84d13b..4968542 100644
+--- a/esphome/components/api/api_pb2_service.cpp
++++ b/esphome/components/api/api_pb2_service.cpp
+@@ -25,9 +25,9 @@ void APIServerConnectionBase::log_receive_message_(const LogString *name) {
+ void APIConnection::read_message_(uint32_t msg_size, uint32_t msg_type, const uint8_t *msg_data) {
+   // Check authentication
+   switch (msg_type) {
+-    case HelloRequest::MESSAGE_TYPE:       // No setup required
++    case HelloRequest::MESSAGE_TYPE:  // No setup required
+     case DisconnectRequest::MESSAGE_TYPE:  // No setup required
+-    case PingRequest::MESSAGE_TYPE:        // No setup required
++    case PingRequest::MESSAGE_TYPE:  // No setup required
+       break;
+     default:
+       if (!this->check_authenticated_()) {
+@@ -773,6 +773,17 @@ void APIConnection::read_message_(uint32_t msg_size, uint32_t msg_type, const ui
+       this->on_crash_report_request();
+       break;
+     }
++#endif
++#ifdef USE_HUMIDIFIER
++    case HumidifierCommandRequest::MESSAGE_TYPE: {
++      HumidifierCommandRequest msg;
++      msg.decode(msg_data, msg_size);
++#ifdef HAS_PROTO_MESSAGE_DUMP
++      this->log_receive_message_(LOG_STR("on_humidifier_command_request"), msg);
++#endif
++      this->on_humidifier_command_request(msg);
++      break;
++    }
+ #endif
+     default:
+       break;
+diff --git a/esphome/components/api/api_pb2_service.h b/esphome/components/api/api_pb2_service.h
+index 3e7f725..947df99 100644
+--- a/esphome/components/api/api_pb2_service.h
++++ b/esphome/components/api/api_pb2_service.h
+@@ -15,254 +15,297 @@ class APIServerConnectionBase {
+   void log_send_message_(const LogString *name, const char *dump);
+   void log_receive_message_(const LogString *name, const ProtoMessage &msg);
+   void log_receive_message_(const LogString *name);
+-
+  public:
+ #endif
+ 
+-  void on_hello_request(const HelloRequest &value) {};
++  void on_hello_request(const HelloRequest &value){};
+ 
+-  void on_disconnect_request(const DisconnectRequest &value) {};
+-  void on_disconnect_response() {};
+-  void on_ping_request() {};
+-  void on_ping_response() {};
+-  void on_device_info_request() {};
++  void on_disconnect_request(const DisconnectRequest &value){};
++  void on_disconnect_response(){};
++  void on_ping_request(){};
++  void on_ping_response(){};
++  void on_device_info_request(){};
+ 
+-  void on_device_capabilities_request() {};
++  void on_device_capabilities_request(){};
+ 
+ #ifdef USE_API_WIZARD
+-  void on_device_wizard_request() {};
++  void on_device_wizard_request(){};
+ #endif
+ 
+ #ifdef USE_API_WIZARD_INPUTS
+-  void on_wizard_input_set_request(const WizardInputSetRequest &value) {};
++  void on_wizard_input_set_request(const WizardInputSetRequest &value){};
+ #endif
+-  void on_list_entities_request() {};
++  void on_list_entities_request(){};
+ 
+-  void on_subscribe_states_request() {};
++  void on_subscribe_states_request(){};
+ #ifdef USE_CRASH_REPORT
+-  void on_crash_report_request() {};
++  void on_crash_report_request(){};
+ #endif
+ 
++
++
++
++
+ #ifdef USE_COVER
+-  void on_cover_command_request(const CoverCommandRequest &value) {};
++  void on_cover_command_request(const CoverCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_FAN
+-  void on_fan_command_request(const FanCommandRequest &value) {};
++  void on_fan_command_request(const FanCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_LIGHT
+-  void on_light_command_request(const LightCommandRequest &value) {};
++  void on_light_command_request(const LightCommandRequest &value){};
+ #endif
+ 
++
++
++
+ #ifdef USE_SWITCH
+-  void on_switch_command_request(const SwitchCommandRequest &value) {};
++  void on_switch_command_request(const SwitchCommandRequest &value){};
+ #endif
+ 
+-  void on_subscribe_logs_request(const SubscribeLogsRequest &value) {};
++
++  void on_subscribe_logs_request(const SubscribeLogsRequest &value){};
+ 
+ #ifdef USE_API_NOISE
+-  void on_noise_encryption_set_key_request(const NoiseEncryptionSetKeyRequest &value) {};
++  void on_noise_encryption_set_key_request(const NoiseEncryptionSetKeyRequest &value){};
+ #endif
+ 
+ #ifdef USE_API_HOMEASSISTANT_SERVICES
+-  void on_subscribe_homeassistant_services_request() {};
++  void on_subscribe_homeassistant_services_request(){};
+ #endif
+ 
+ #ifdef USE_API_HOMEASSISTANT_ACTION_RESPONSES
+-  void on_homeassistant_action_response(const HomeassistantActionResponse &value) {};
++  void on_homeassistant_action_response(const HomeassistantActionResponse &value){};
+ #endif
+ #ifdef USE_API_HOMEASSISTANT_STATES
+-  void on_subscribe_home_assistant_states_request() {};
++  void on_subscribe_home_assistant_states_request(){};
+ #endif
+ 
+ #ifdef USE_API_HOMEASSISTANT_STATES
+-  void on_home_assistant_state_response(const HomeAssistantStateResponse &value) {};
++  void on_home_assistant_state_response(const HomeAssistantStateResponse &value){};
+ #endif
+ 
+-  void on_get_time_response(const GetTimeResponse &value) {};
++  void on_get_time_response(const GetTimeResponse &value){};
+ 
+ #ifdef USE_API_USER_DEFINED_ACTIONS
+-  void on_execute_service_request(const ExecuteServiceRequest &value) {};
++  void on_execute_service_request(const ExecuteServiceRequest &value){};
+ #endif
+ 
++
++
+ #ifdef USE_CAMERA
+-  void on_camera_image_request(const CameraImageRequest &value) {};
++  void on_camera_image_request(const CameraImageRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_CLIMATE
+-  void on_climate_command_request(const ClimateCommandRequest &value) {};
++  void on_climate_command_request(const ClimateCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_WATER_HEATER
+-  void on_water_heater_command_request(const WaterHeaterCommandRequest &value) {};
++  void on_water_heater_command_request(const WaterHeaterCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_NUMBER
+-  void on_number_command_request(const NumberCommandRequest &value) {};
++  void on_number_command_request(const NumberCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_SELECT
+-  void on_select_command_request(const SelectCommandRequest &value) {};
++  void on_select_command_request(const SelectCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_SIREN
+-  void on_siren_command_request(const SirenCommandRequest &value) {};
++  void on_siren_command_request(const SirenCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_LOCK
+-  void on_lock_command_request(const LockCommandRequest &value) {};
++  void on_lock_command_request(const LockCommandRequest &value){};
+ #endif
+ 
+ #ifdef USE_BUTTON
+-  void on_button_command_request(const ButtonCommandRequest &value) {};
++  void on_button_command_request(const ButtonCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_MEDIA_PLAYER
+-  void on_media_player_command_request(const MediaPlayerCommandRequest &value) {};
++  void on_media_player_command_request(const MediaPlayerCommandRequest &value){};
+ #endif
+ #ifdef USE_BLUETOOTH_PROXY
+-  void on_subscribe_bluetooth_le_advertisements_request(const SubscribeBluetoothLEAdvertisementsRequest &value) {};
++  void on_subscribe_bluetooth_le_advertisements_request(const SubscribeBluetoothLEAdvertisementsRequest &value){};
+ #endif
+ 
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_bluetooth_device_request(const BluetoothDeviceRequest &value) {};
++  void on_bluetooth_device_request(const BluetoothDeviceRequest &value){};
+ #endif
+ 
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_bluetooth_gatt_get_services_request(const BluetoothGATTGetServicesRequest &value) {};
++  void on_bluetooth_gatt_get_services_request(const BluetoothGATTGetServicesRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_bluetooth_gatt_read_request(const BluetoothGATTReadRequest &value) {};
++  void on_bluetooth_gatt_read_request(const BluetoothGATTReadRequest &value){};
+ #endif
+ 
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_bluetooth_gatt_write_request(const BluetoothGATTWriteRequest &value) {};
++  void on_bluetooth_gatt_write_request(const BluetoothGATTWriteRequest &value){};
+ #endif
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_bluetooth_gatt_read_descriptor_request(const BluetoothGATTReadDescriptorRequest &value) {};
++  void on_bluetooth_gatt_read_descriptor_request(const BluetoothGATTReadDescriptorRequest &value){};
+ #endif
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_bluetooth_gatt_write_descriptor_request(const BluetoothGATTWriteDescriptorRequest &value) {};
++  void on_bluetooth_gatt_write_descriptor_request(const BluetoothGATTWriteDescriptorRequest &value){};
+ #endif
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_bluetooth_gatt_notify_request(const BluetoothGATTNotifyRequest &value) {};
++  void on_bluetooth_gatt_notify_request(const BluetoothGATTNotifyRequest &value){};
+ #endif
+ 
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_subscribe_bluetooth_connections_free_request() {};
++  void on_subscribe_bluetooth_connections_free_request(){};
+ #endif
+ 
++
++
++
++
++
+ #ifdef USE_BLUETOOTH_PROXY
+-  void on_unsubscribe_bluetooth_le_advertisements_request() {};
++  void on_unsubscribe_bluetooth_le_advertisements_request(){};
+ #endif
+ 
++
+ #ifdef USE_BLUETOOTH_PROXY
+-  void on_bluetooth_scanner_set_mode_request(const BluetoothScannerSetModeRequest &value) {};
++  void on_bluetooth_scanner_set_mode_request(const BluetoothScannerSetModeRequest &value){};
+ #endif
+ #ifdef USE_VOICE_ASSISTANT
+-  void on_subscribe_voice_assistant_request(const SubscribeVoiceAssistantRequest &value) {};
++  void on_subscribe_voice_assistant_request(const SubscribeVoiceAssistantRequest &value){};
+ #endif
+ 
+ #ifdef USE_VOICE_ASSISTANT
+-  void on_voice_assistant_response(const VoiceAssistantResponse &value) {};
++  void on_voice_assistant_response(const VoiceAssistantResponse &value){};
+ #endif
+ #ifdef USE_VOICE_ASSISTANT
+-  void on_voice_assistant_event_response(const VoiceAssistantEventResponse &value) {};
++  void on_voice_assistant_event_response(const VoiceAssistantEventResponse &value){};
+ #endif
+ #ifdef USE_VOICE_ASSISTANT
+-  void on_voice_assistant_audio(const VoiceAssistantAudio &value) {};
++  void on_voice_assistant_audio(const VoiceAssistantAudio &value){};
+ #endif
+ #ifdef USE_VOICE_ASSISTANT
+-  void on_voice_assistant_timer_event_response(const VoiceAssistantTimerEventResponse &value) {};
++  void on_voice_assistant_timer_event_response(const VoiceAssistantTimerEventResponse &value){};
+ #endif
+ #ifdef USE_VOICE_ASSISTANT
+-  void on_voice_assistant_announce_request(const VoiceAssistantAnnounceRequest &value) {};
++  void on_voice_assistant_announce_request(const VoiceAssistantAnnounceRequest &value){};
+ #endif
+ 
+ #ifdef USE_VOICE_ASSISTANT
+-  void on_voice_assistant_configuration_request(const VoiceAssistantConfigurationRequest &value) {};
++  void on_voice_assistant_configuration_request(const VoiceAssistantConfigurationRequest &value){};
+ #endif
+ 
+ #ifdef USE_VOICE_ASSISTANT
+-  void on_voice_assistant_set_configuration(const VoiceAssistantSetConfiguration &value) {};
++  void on_voice_assistant_set_configuration(const VoiceAssistantSetConfiguration &value){};
+ #endif
+ 
++
+ #ifdef USE_ALARM_CONTROL_PANEL
+-  void on_alarm_control_panel_command_request(const AlarmControlPanelCommandRequest &value) {};
++  void on_alarm_control_panel_command_request(const AlarmControlPanelCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_TEXT
+-  void on_text_command_request(const TextCommandRequest &value) {};
++  void on_text_command_request(const TextCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_DATETIME_DATE
+-  void on_date_command_request(const DateCommandRequest &value) {};
++  void on_date_command_request(const DateCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_DATETIME_TIME
+-  void on_time_command_request(const TimeCommandRequest &value) {};
++  void on_time_command_request(const TimeCommandRequest &value){};
+ #endif
+ 
++
++
++
++#ifdef USE_HUMIDIFIER
++  void on_humidifier_command_request(const HumidifierCommandRequest &value){};
++#endif
++
++
+ #ifdef USE_VALVE
+-  void on_valve_command_request(const ValveCommandRequest &value) {};
++  void on_valve_command_request(const ValveCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_DATETIME_DATETIME
+-  void on_date_time_command_request(const DateTimeCommandRequest &value) {};
++  void on_date_time_command_request(const DateTimeCommandRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_UPDATE
+-  void on_update_command_request(const UpdateCommandRequest &value) {};
++  void on_update_command_request(const UpdateCommandRequest &value){};
+ #endif
+ #ifdef USE_ZWAVE_PROXY
+-  void on_z_wave_proxy_frame(const ZWaveProxyFrame &value) {};
++  void on_z_wave_proxy_frame(const ZWaveProxyFrame &value){};
+ #endif
+ #ifdef USE_ZWAVE_PROXY
+-  void on_z_wave_proxy_request(const ZWaveProxyRequest &value) {};
++  void on_z_wave_proxy_request(const ZWaveProxyRequest &value){};
+ #endif
+ 
++
+ #ifdef USE_IR_RF
+-  void on_infrared_rf_transmit_raw_timings_request(const InfraredRFTransmitRawTimingsRequest &value) {};
++  void on_infrared_rf_transmit_raw_timings_request(const InfraredRFTransmitRawTimingsRequest &value){};
+ #endif
+ 
++
++
+ #ifdef USE_SERIAL_PROXY
+-  void on_serial_proxy_configure_request(const SerialProxyConfigureRequest &value) {};
++  void on_serial_proxy_configure_request(const SerialProxyConfigureRequest &value){};
+ #endif
+ 
+ #ifdef USE_SERIAL_PROXY
+-  void on_serial_proxy_write_request(const SerialProxyWriteRequest &value) {};
++  void on_serial_proxy_write_request(const SerialProxyWriteRequest &value){};
+ #endif
+ #ifdef USE_SERIAL_PROXY
+-  void on_serial_proxy_set_modem_pins_request(const SerialProxySetModemPinsRequest &value) {};
++  void on_serial_proxy_set_modem_pins_request(const SerialProxySetModemPinsRequest &value){};
+ #endif
+ #ifdef USE_SERIAL_PROXY
+-  void on_serial_proxy_get_modem_pins_request(const SerialProxyGetModemPinsRequest &value) {};
++  void on_serial_proxy_get_modem_pins_request(const SerialProxyGetModemPinsRequest &value){};
+ #endif
+ 
+ #ifdef USE_SERIAL_PROXY
+-  void on_serial_proxy_request(const SerialProxyRequest &value) {};
++  void on_serial_proxy_request(const SerialProxyRequest &value){};
+ #endif
+ 
+ #ifdef USE_SERIAL_PROXY
+-  void on_serial_proxy_set_mode_request(const SerialProxySetModeRequest &value) {};
++  void on_serial_proxy_set_mode_request(const SerialProxySetModeRequest &value){};
+ #endif
+ #ifdef USE_SERIAL_PROXY
+-  void on_subscribe_serial_proxy_identity_request() {};
++  void on_subscribe_serial_proxy_identity_request(){};
+ #endif
+ 
+ #ifdef USE_BLUETOOTH_PROXY_CONNECTIONS
+-  void on_bluetooth_set_connection_params_request(const BluetoothSetConnectionParamsRequest &value) {};
++  void on_bluetooth_set_connection_params_request(const BluetoothSetConnectionParamsRequest &value){};
+ #endif
+ 
+ #ifdef USE_SENDSPIN
+-  void on_sendspin_pairing_token_request() {};
++  void on_sendspin_pairing_token_request(){};
+ #endif
+ 
+ #ifdef USE_STORE_YAML
+-  void on_get_yaml_request() {};
++  void on_get_yaml_request(){};
+ #endif
++
+ };
+ 
+ }  // namespace esphome::api
+diff --git a/esphome/components/api/api_server.h b/esphome/components/api/api_server.h
+index 5aa3531..8c5ea14 100644
+--- a/esphome/components/api/api_server.h
++++ b/esphome/components/api/api_server.h
+@@ -149,6 +149,9 @@ class APIServer final : public Component
+ #ifdef USE_LOCK
+   void on_lock_update(lock::Lock *obj) { this->on_state_<LockStateResponse>(obj); }
+ #endif
++#ifdef USE_HUMIDIFIER
++  void on_humidifier_update(humidifier::Humidifier *obj) { this->on_state_<HumidifierStateResponse>(obj); }
++#endif
+ #ifdef USE_VALVE
+   void on_valve_update(valve::Valve *obj) { this->on_state_<ValveStateResponse>(obj); }
+ #endif
+diff --git a/esphome/components/api/list_entities.cpp b/esphome/components/api/list_entities.cpp
+index 57ff616..084c304 100644
+--- a/esphome/components/api/list_entities.cpp
++++ b/esphome/components/api/list_entities.cpp
+@@ -39,6 +39,9 @@ LIST_ENTITIES_HANDLER(text_sensor, text_sensor::TextSensor, ListEntitiesTextSens
+ #ifdef USE_LOCK
+ LIST_ENTITIES_HANDLER(lock, lock::Lock, ListEntitiesLockResponse)
+ #endif
++#ifdef USE_HUMIDIFIER
++LIST_ENTITIES_HANDLER(humidifier, humidifier::Humidifier, ListEntitiesHumidifierResponse)
++#endif
+ #ifdef USE_VALVE
+ LIST_ENTITIES_HANDLER(valve, valve::Valve, ListEntitiesValveResponse)
+ #endif
+diff --git a/esphome/components/api/subscribe_state.cpp b/esphome/components/api/subscribe_state.cpp
+index c0aba95..7f8468b 100644
+--- a/esphome/components/api/subscribe_state.cpp
++++ b/esphome/components/api/subscribe_state.cpp
+@@ -52,6 +52,9 @@ INITIAL_STATE_HANDLER(select, select::Select, SelectStateResponse)
+ #ifdef USE_LOCK
+ INITIAL_STATE_HANDLER(lock, lock::Lock, LockStateResponse)
+ #endif
++#ifdef USE_HUMIDIFIER
++INITIAL_STATE_HANDLER(humidifier, humidifier::Humidifier, HumidifierStateResponse)
++#endif
+ #ifdef USE_VALVE
+ INITIAL_STATE_HANDLER(valve, valve::Valve, ValveStateResponse)
+ #endif
+diff --git a/esphome/components/humidifier/__init__.py b/esphome/components/humidifier/__init__.py
+new file mode 100644
+index 0000000..f9e08b1
+--- /dev/null
++++ b/esphome/components/humidifier/__init__.py
+@@ -0,0 +1,65 @@
++import math
++import struct
++
++import esphome.codegen as cg
++import esphome.config_validation as cv
++from esphome.const import CONF_DEVICE_CLASS, CONF_ID, CONF_MQTT_ID
++from esphome.core import entity_helpers
++from esphome.core import CORE
++from esphome.core.entity_helpers import entity_duplicate_validator, queue_entity_register, setup_entity
++
++DOMAIN = "humidifier"
++IS_PLATFORM_COMPONENT = True
++humidifier_ns = cg.esphome_ns.namespace("humidifier")
++Humidifier = humidifier_ns.class_("Humidifier", cg.EntityBase)
++CONF_MIN_HUMIDITY = "min_humidity"
++CONF_MAX_HUMIDITY = "max_humidity"
++CONF_HUMIDITY_STEP = "humidity_step"
++
++
++def validate_range(config):
++    low, high, step = (config[CONF_MIN_HUMIDITY], config[CONF_MAX_HUMIDITY], config[CONF_HUMIDITY_STEP])
++    if not all(math.isfinite(x) for x in (low, high, step)) or not 0 <= low < high <= 100 or not 0 < step <= high - low:
++        raise cv.Invalid("humidity requires 0 <= min < max <= 100 and 0 < step <= max - min")
++    if not all(float(x).is_integer() for x in (low, high, step)):
++        raise cv.Invalid("min_humidity, max_humidity and humidity_step must be integers for Home Assistant compatibility")
++    steps = (high - low) / step
++    if not math.isfinite(steps) or struct.unpack("f", struct.pack("f", step))[0] == 0:
++        raise cv.Invalid("humidity_step is too small")
++    if not math.isclose(steps, round(steps), rel_tol=0, abs_tol=1e-5):
++        raise cv.Invalid("humidity range must be divisible by humidity_step")
++    return config
++
++
++_SCHEMA = cv.ENTITY_BASE_SCHEMA.extend(cv.MQTT_COMMAND_COMPONENT_SCHEMA).extend({
++    cv.OnlyWith(CONF_MQTT_ID, "mqtt"): cv.declare_id(entity_helpers.mqtt_component_class("MQTTHumidifierComponent")),
++    cv.Optional(CONF_DEVICE_CLASS): cv.one_of("humidifier", "dehumidifier", lower=True),
++    cv.Optional(CONF_MIN_HUMIDITY, default=0): cv.float_,
++    cv.Optional(CONF_MAX_HUMIDITY, default=100): cv.float_,
++    cv.Optional(CONF_HUMIDITY_STEP, default=1): cv.float_,
++})
++_SCHEMA.add_extra(entity_duplicate_validator(DOMAIN))
++_SCHEMA.add_extra(validate_range)
++
++
++def humidifier_schema(class_):
++    return _SCHEMA.extend({cv.GenerateID(): cv.declare_id(class_)})
++
++
++@setup_entity(DOMAIN)
++async def setup_humidifier_core_(var, config):
++    entity_helpers.setup_device_class(config)
++    cg.add(var.set_humidity_range(config[CONF_MIN_HUMIDITY], config[CONF_MAX_HUMIDITY], config[CONF_HUMIDITY_STEP]))
++    await entity_helpers.setup_entity_integrations(var, config)
++
++
++async def new_humidifier(config):
++    var = cg.new_Pvariable(config[CONF_ID])
++    queue_entity_register(DOMAIN, config)
++    CORE.register_platform_component(DOMAIN, var)
++    await setup_humidifier_core_(var, config)
++    return var
++
++
++async def to_code(config):
++    cg.add_global(humidifier_ns.using)
+diff --git a/esphome/components/humidifier/humidifier.cpp b/esphome/components/humidifier/humidifier.cpp
+new file mode 100644
+index 0000000..851a4ff
+--- /dev/null
++++ b/esphome/components/humidifier/humidifier.cpp
+@@ -0,0 +1,12 @@
++#include "humidifier.h"
++#include "esphome/core/controller_registry.h"
++
++namespace esphome::humidifier {
++void Humidifier::publish_state() {
++  this->set_has_state(true);
++  this->callbacks_.call();
++#ifdef USE_CONTROLLER_REGISTRY
++  ControllerRegistry::notify_humidifier_update(this);
++#endif
++}
++}  // namespace esphome::humidifier
+diff --git a/esphome/components/humidifier/humidifier.h b/esphome/components/humidifier/humidifier.h
+new file mode 100644
+index 0000000..24396f3
+--- /dev/null
++++ b/esphome/components/humidifier/humidifier.h
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include "esphome/core/entity_base.h"
++#include "esphome/core/helpers.h"
++#include "humidifier_model.h"
++
++namespace esphome::humidifier {
++
++class Humidifier : public EntityBase {
++ public:
++  void set_modes(std::vector<std::string> modes) { model_.set_modes(std::move(modes)); }
++  void set_humidity_range(float min, float max, float step) { model_.set_humidity_range(min, max, step); }
++  float min_humidity() const { return model_.min_humidity(); }
++  float max_humidity() const { return model_.max_humidity(); }
++  float humidity_step() const { return model_.humidity_step(); }
++  const std::vector<std::string> &modes() const { return model_.modes(); }
++  bool is_on() const { return model_.is_on(); }
++  bool is_active() const { return model_.is_active(); }
++  float current_humidity() const { return model_.current_humidity(); }
++  float target_humidity() const { return model_.target_humidity(); }
++  const std::string &mode() const { return model_.mode(); }
++  bool set_current_humidity(float value) {
++    bool valid = model_.set_current_humidity(value);
++    publish_state();
++    return valid;
++  }
++  void set_active(bool value) { model_.set_active(value); publish_state(); }
++  // True means the command was valid and dispatched, not that hardware accepted it.
++  bool apply(const HumidifierCommand &command) {
++    if (!model_.validate(command) || !this->can_control()) return false;
++    this->control(command);
++    return true;
++  }
++  // Publish only state observed from the device, or explicitly assumed by an optimistic platform.
++  bool publish_confirmed_state(const HumidifierCommand &state) {
++    if (!model_.apply(state)) return false;
++    publish_state();
++    return true;
++  }
++  void publish_state();
++  void add_on_state_callback(std::function<void()> callback) { callbacks_.add(std::move(callback)); }
++ protected:
++  // Implementations dispatch commands; they publish later when state is known.
++  virtual bool can_control() { return true; }
++  virtual void control(const HumidifierCommand &command) = 0;
++  HumidifierModel model_{{}};
++  CallbackManager<void()> callbacks_;
++};
++
++}  // namespace esphome::humidifier
+diff --git a/esphome/components/humidifier/humidifier_model.h b/esphome/components/humidifier/humidifier_model.h
+new file mode 100644
+index 0000000..8deebfd
+--- /dev/null
++++ b/esphome/components/humidifier/humidifier_model.h
+@@ -0,0 +1,84 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace esphome::humidifier {
++
++// A command carries only requested changes; false and zero remain meaningful.
++struct HumidifierCommand {
++  std::optional<bool> on;
++  std::optional<float> target_humidity;
++  std::optional<std::string> mode;
++};
++
++// Experimental protocol-independent model. This does not control hardware.
++class HumidifierModel {
++ public:
++  explicit HumidifierModel(std::vector<std::string> modes) : modes_(std::move(modes)) {}
++  void set_modes(std::vector<std::string> modes) { modes_ = std::move(modes); }
++  void set_humidity_range(float min, float max, float step) { min_ = min; max_ = max; step_ = step; }
++  float min_humidity() const { return min_; }
++  float max_humidity() const { return max_; }
++  float humidity_step() const { return step_; }
++  const std::vector<std::string> &modes() const { return modes_; }
++
++  bool validate(const HumidifierCommand &command) const {
++    if (command.target_humidity && !valid_target_(*command.target_humidity))
++      return false;
++    if (command.mode && std::find(modes_.begin(), modes_.end(), *command.mode) == modes_.end())
++      return false;
++    return true;
++  }
++
++  bool apply(const HumidifierCommand &command) {
++    if (!validate(command)) return false;
++    if (command.on)
++      on_ = *command.on;
++    if (command.target_humidity)
++      target_humidity_ = *command.target_humidity;
++    if (command.mode)
++      mode_ = *command.mode;
++    return true;
++  }
++
++  bool set_current_humidity(float value) {
++    if (!valid_humidity_(value)) {
++      current_humidity_ = std::numeric_limits<float>::quiet_NaN();
++      return false;
++    }
++    current_humidity_ = value;
++    return true;
++  }
++  // Source state can become invalid independently of command validation.
++  void clear_target_humidity() { target_humidity_ = std::numeric_limits<float>::quiet_NaN(); }
++  void clear_mode() { mode_.clear(); }
++  void set_active(bool active) { active_ = active; }
++  bool is_on() const { return on_; }
++  bool is_active() const { return active_; }
++  float current_humidity() const { return current_humidity_; }
++  float target_humidity() const { return target_humidity_; }
++  const std::string &mode() const { return mode_; }
++
++ private:
++  static bool valid_humidity_(float value) { return std::isfinite(value) && value >= 0 && value <= 100; }
++  bool valid_target_(float value) const {
++    if (!valid_humidity_(value) || value < min_ || value > max_) return false;
++    float steps = (value - min_) / step_;
++    return std::fabs(steps - std::round(steps)) <= 1e-4f;
++  }
++  float min_{0}, max_{100}, step_{1};
++  std::vector<std::string> modes_;
++  std::string mode_;
++  float current_humidity_{std::numeric_limits<float>::quiet_NaN()};
++  float target_humidity_{std::numeric_limits<float>::quiet_NaN()};
++  bool on_{false};
++  bool active_{false};
++};
++
++}  // namespace esphome::humidifier
+diff --git a/esphome/components/hygrostat/README.md b/esphome/components/hygrostat/README.md
+new file mode 100644
+index 0000000..f2dbfec
+--- /dev/null
++++ b/esphome/components/hygrostat/README.md
+@@ -0,0 +1,25 @@
++# Hygrostat: seguridad de lectura
++
++El hygrostat solo controla humidificación: activa la salida cuando la humedad
++es baja. La configuración `device_class: dehumidifier` se rechaza para evitar
++que un deshumidificador funcione en el sentido contrario al esperado. La clase
++`dehumidifier` sigue disponible para otras plataformas que implementen su propia
++lógica; este hygrostat no implementa deshumidificación.
++
++`sensor_timeout` limita el tiempo desde la última publicación válida del sensor;
++por defecto son 5 minutos y debe estar entre 1 ms y 2147483647 ms. Ajústalo
++por encima del intervalo real de publicación, con margen. Al vencer se publica
++humedad desconocida y se ejecuta `idle_action` sin esperar `min_run_time`. Para
++volver a funcionar necesita una nueva publicación válida, y sigue aplicándose
++`min_off_time`. Al arrancar se espera una publicación nueva: el estado en caché
++no tiene una antigüedad fiable.
++
++El timeout detecta ausencia de publicaciones, no un sensor averiado que sigue
++publicando el mismo valor: lecturas idénticas pueden ser legítimas. Los filtros
++que suprimen valores repetidos pueden causar desconexiones por timeout; configura
++el sensor para que publique periódicamente. Si se requiere protección adicional
++contra valores físicamente inverosímiles, utilice supervisión independiente.
++
++Los umbrales de encendido y apagado normalmente incluyen sus límites. Si ambos
++coinciden (incluido por redondeo), la igualdad corresponde al apagado: para
++encender debe estar estrictamente por debajo del umbral.
+diff --git a/esphome/components/hygrostat/__init__.py b/esphome/components/hygrostat/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/esphome/components/hygrostat/humidifier.py b/esphome/components/hygrostat/humidifier.py
+new file mode 100644
+index 0000000..7d37443
+--- /dev/null
++++ b/esphome/components/hygrostat/humidifier.py
+@@ -0,0 +1,53 @@
++import math
++from esphome import automation
++import esphome.codegen as cg
++import esphome.config_validation as cv
++from esphome.components import humidifier, sensor
++from esphome.const import CONF_DEVICE_CLASS, CONF_SENSOR
++
++DEPENDENCIES = ["sensor"]
++ns = cg.esphome_ns.namespace("hygrostat")
++Hygrostat = ns.class_("Hygrostat", humidifier.Humidifier, cg.Component)
++CONF_DEFAULT_TARGET = "default_target_humidity"
++CONF_HUMIDIFY_ACTION = "humidify_action"
++CONF_IDLE_ACTION = "idle_action"
++
++
++def validate(config):
++    if config.get(CONF_DEVICE_CLASS) == "dehumidifier":
++        raise cv.Invalid("hygrostat only supports humidification; dehumidifier control would run in the wrong direction")
++    target = config[CONF_DEFAULT_TARGET]
++    low = config[humidifier.CONF_MIN_HUMIDITY]
++    high = config[humidifier.CONF_MAX_HUMIDITY]
++    step = config[humidifier.CONF_HUMIDITY_STEP]
++    if not math.isfinite(target) or not low <= target <= high or abs((target-low)/step - round((target-low)/step)) > 1e-4:
++        raise cv.Invalid("default_target_humidity must lie on the configured humidity range and step")
++    for key in ("dry_tolerance", "wet_tolerance"):
++        if not math.isfinite(config[key]):
++            raise cv.Invalid(f"{key} must be finite")
++    return config
++
++CONFIG_SCHEMA = cv.All(humidifier.humidifier_schema(Hygrostat).extend({
++    cv.Required(CONF_SENSOR): cv.use_id(sensor.Sensor),
++    cv.Required(CONF_HUMIDIFY_ACTION): automation.validate_automation(single=True),
++    cv.Required(CONF_IDLE_ACTION): automation.validate_automation(single=True),
++    cv.Optional(CONF_DEFAULT_TARGET, default=50): cv.float_,
++    cv.Optional("dry_tolerance", default=2): cv.float_range(min=0, max=100),
++    cv.Optional("wet_tolerance", default=2): cv.float_range(min=0, max=100),
++    cv.Optional("sensor_timeout", default="5min"): cv.All(cv.positive_time_period_milliseconds, cv.Range(min=cv.TimePeriod(milliseconds=1), max=cv.TimePeriod(milliseconds=2147483647))),
++    cv.Optional("min_run_time", default="0s"): cv.positive_time_period_milliseconds,
++    cv.Optional("min_off_time", default="0s"): cv.positive_time_period_milliseconds,
++    cv.Optional("restore_state", default=False): cv.boolean,
++}).extend(cv.COMPONENT_SCHEMA), validate)
++
++async def to_code(config):
++    var = await humidifier.new_humidifier(config)
++    await cg.register_component(var, config)
++    cg.add(var.set_sensor(await cg.get_variable(config[CONF_SENSOR])))
++    cg.add(var.set_default_target(config[CONF_DEFAULT_TARGET]))
++    cg.add(var.set_tolerances(config["dry_tolerance"], config["wet_tolerance"]))
++    cg.add(var.set_times(config["min_run_time"], config["min_off_time"]))
++    cg.add(var.set_sensor_timeout(config["sensor_timeout"]))
++    cg.add(var.set_restore_state(config["restore_state"]))
++    await automation.build_automation(var.get_humidify_trigger(), [], config[CONF_HUMIDIFY_ACTION])
++    await automation.build_automation(var.get_idle_trigger(), [], config[CONF_IDLE_ACTION])
+diff --git a/esphome/components/hygrostat/hygrostat.cpp b/esphome/components/hygrostat/hygrostat.cpp
+new file mode 100644
+index 0000000..a91c6c3
+--- /dev/null
++++ b/esphome/components/hygrostat/hygrostat.cpp
+@@ -0,0 +1,68 @@
++#include "hygrostat.h"
++#include "esphome/core/hal.h"
++
++namespace esphome::hygrostat {
++void Hygrostat::setup() {
++  logic_ = HygrostatLogic(low_, high_, min_on_, min_off_);
++  logic_.reset(millis());
++  // Drive the output safe even when the previous boot left it energized.
++  idle_trigger_.trigger();
++  humidifier::HumidifierCommand cmd;
++  cmd.target_humidity = default_target_;
++  cmd.on = false;
++  model_.apply(cmd);
++  if (restore_) {
++    preference_ = make_entity_preference<Saved>();
++    Saved saved{};
++    if (preference_.load(&saved)) {
++      cmd.target_humidity = saved.target;
++      cmd.on = saved.on;
++      model_.apply(cmd);  // Invalid saved target rejects the complete restore.
++    }
++  }
++  add_on_state_callback([this]() {
++    if (evaluating_) return;
++    if (restore_) {
++      Saved saved{target_humidity(), is_on()};
++      preference_.save(&saved);
++    }
++    evaluate_();
++  });
++  sensor_->add_on_state_callback([this](float value) {
++    reading_ = value;
++    last_reading_ = millis();
++    fresh_ = std::isfinite(value) && value >= 0 && value <= 100;
++    evaluating_ = true;
++    set_current_humidity(value);
++    evaluating_ = false;
++    evaluate_();
++  });
++  // A cached value has no trustworthy age; wait for a new sensor publication.
++  reading_ = NAN;
++  evaluating_ = true;
++  set_current_humidity(reading_);
++  evaluating_ = false;
++  evaluate_();
++  publish_state();
++}
++void Hygrostat::loop() { evaluate_(); }
++void Hygrostat::evaluate_() {
++  if (evaluating_) return;
++  evaluating_ = true;
++  const uint32_t now = millis();
++  if (fresh_ && uint32_t(now - last_reading_) >= sensor_timeout_) {
++    fresh_ = false;
++    reading_ = NAN;
++    set_current_humidity(NAN);
++  }
++  bool active = logic_.update(now, is_on() && fresh_, reading_, target_humidity());
++  if (active != is_active()) {
++    humidify_trigger_.stop_action();
++    idle_trigger_.stop_action();
++    if (active) humidify_trigger_.trigger();
++    else idle_trigger_.trigger();
++    set_active(active);
++  }
++  evaluating_ = false;
++}
++}
+diff --git a/esphome/components/hygrostat/hygrostat.h b/esphome/components/hygrostat/hygrostat.h
+new file mode 100644
+index 0000000..c128a9b
+--- /dev/null
++++ b/esphome/components/hygrostat/hygrostat.h
+@@ -0,0 +1,34 @@
++#pragma once
++#include "esphome/core/component.h"
++#include "esphome/core/automation.h"
++#include "esphome/core/preferences.h"
++#include "esphome/components/humidifier/humidifier.h"
++#include "esphome/components/sensor/sensor.h"
++#include "hygrostat_logic.h"
++
++namespace esphome::hygrostat {
++class Hygrostat : public humidifier::Humidifier, public Component {
++ public:
++  void set_sensor(sensor::Sensor *sensor) { sensor_ = sensor; }
++  void set_default_target(float target) { default_target_ = target; }
++  void set_tolerances(float low, float high) { low_ = low; high_ = high; }
++  void set_times(uint32_t on, uint32_t off) { min_on_ = on; min_off_ = off; }
++  void set_restore_state(bool restore) { restore_ = restore; }
++  void set_sensor_timeout(uint32_t timeout) { sensor_timeout_ = timeout; }
++  Trigger<> *get_humidify_trigger() { return &humidify_trigger_; }
++  Trigger<> *get_idle_trigger() { return &idle_trigger_; }
++  void setup() override;
++  void loop() override;
++ protected:
++  void control(const humidifier::HumidifierCommand &command) override { publish_confirmed_state(command); }
++  struct Saved { float target; bool on; };
++  void evaluate_();
++  sensor::Sensor *sensor_{nullptr};
++  float default_target_{50}, low_{2}, high_{2}, reading_{NAN};
++  uint32_t min_on_{0}, min_off_{0}, sensor_timeout_{300000}, last_reading_{0};
++  bool restore_{false}, evaluating_{false}, fresh_{false};
++  HygrostatLogic logic_{2, 2, 0, 0};
++  ESPPreferenceObject preference_;
++  Trigger<> humidify_trigger_, idle_trigger_;
++};
++}
+diff --git a/esphome/components/hygrostat/hygrostat_logic.h b/esphome/components/hygrostat/hygrostat_logic.h
+new file mode 100644
+index 0000000..b7e37fc
+--- /dev/null
++++ b/esphome/components/hygrostat/hygrostat_logic.h
+@@ -0,0 +1,29 @@
++#pragma once
++#include <cmath>
++#include <cstdint>
++
++namespace esphome::hygrostat {
++// Invalid readings and explicit OFF always bypass the minimum run time.
++class HygrostatLogic {
++ public:
++  HygrostatLogic(float low, float high, uint32_t min_on, uint32_t min_off)
++      : low_(low), high_(high), min_on_(min_on), min_off_(min_off) {}
++  bool update(uint32_t now, bool enabled, float humidity, float target) {
++    bool safe = enabled && std::isfinite(humidity) && humidity >= 0 && humidity <= 100 && std::isfinite(target);
++    bool next = active_;
++    if (!safe) next = false;
++    else if (active_ && humidity >= target + high_ && uint32_t(now - changed_) >= min_on_) next = false;
++    // If thresholds coincide (including float rounding), equality belongs to OFF.
++    else if (!active_ && (humidity < target - low_ ||
++                          (humidity == target - low_ && target - low_ < target + high_)) &&
++             uint32_t(now - changed_) >= min_off_) next = true;
++    if (next != active_) { active_ = next; changed_ = now; }
++    return active_;
++  }
++  void reset(uint32_t now) { active_ = false; changed_ = now; }
++ private:
++  float low_, high_;
++  uint32_t min_on_, min_off_, changed_{0};
++  bool active_{false};
++};
++}
+diff --git a/esphome/components/mqtt/mqtt_humidifier.cpp b/esphome/components/mqtt/mqtt_humidifier.cpp
+new file mode 100644
+index 0000000..cf56f2a
+--- /dev/null
++++ b/esphome/components/mqtt/mqtt_humidifier.cpp
+@@ -0,0 +1,70 @@
++#include "mqtt_humidifier.h"
++#if defined(USE_MQTT) && defined(USE_HUMIDIFIER)
++#include "esphome/core/log.h"
++
++namespace esphome::mqtt {
++ESPHOME_LOG_TAG(TAG, "mqtt.humidifier");
++
++void MQTTHumidifierComponent::send_discovery(JsonObject root, SendDiscoveryConfig &config) {
++  root["current_humidity_topic"] = this->get_current_humidity_state_topic();
++  root["target_humidity_command_topic"] = this->get_target_humidity_command_topic();
++  root["target_humidity_state_topic"] = this->get_target_humidity_state_topic();
++  root["action_topic"] = this->get_action_state_topic();
++  root["min_humidity"] = this->device_->min_humidity();
++  root["max_humidity"] = this->device_->max_humidity();
++  if (!this->device_->modes().empty()) {
++    root["payload_reset_mode"] = this->mode_reset_payload_();
++    root["mode_command_topic"] = this->get_mode_command_topic();
++    root["mode_state_topic"] = this->get_mode_state_topic();
++    JsonArray modes = root["modes"].to<JsonArray>();
++    for (const auto &mode : this->device_->modes()) modes.add(mode);
++  }
++}
++
++void MQTTHumidifierComponent::setup() {
++  this->subscribe(this->command_topic_source_(), [this](const std::string &, const std::string &payload) {
++    humidifier::HumidifierCommand cmd;
++    if (payload == "ON") cmd.on = true;
++    else if (payload == "OFF") cmd.on = false;
++    else { ESP_LOGW(TAG, "Invalid power command: %s", payload.c_str()); return; }
++    this->device_->apply(cmd);
++  });
++  this->subscribe(this->get_target_humidity_command_topic_source(), [this](const std::string &, const std::string &payload) {
++    auto value = parse_number<float>(payload);
++    if (!value.has_value()) { ESP_LOGW(TAG, "Invalid humidity: %s", payload.c_str()); return; }
++    humidifier::HumidifierCommand cmd;
++    cmd.target_humidity = *value;
++    if (!this->device_->apply(cmd)) ESP_LOGW(TAG, "Humidity out of range or off step: %s", payload.c_str());
++  });
++  if (!this->device_->modes().empty()) {
++    this->subscribe(this->get_mode_command_topic_source(), [this](const std::string &, const std::string &payload) {
++      humidifier::HumidifierCommand cmd;
++      cmd.mode = payload;
++      if (!this->device_->apply(cmd)) ESP_LOGW(TAG, "Invalid mode: %s", payload.c_str());
++    });
++  }
++  this->device_->add_on_state_callback([this]() { this->publish_state_(); });
++}
++
++std::string MQTTHumidifierComponent::mode_reset_payload_() const {
++  std::string result = "None";
++  const auto &modes = this->device_->modes();
++  while (std::find(modes.begin(), modes.end(), result) != modes.end()) result += '_';
++  return result;
++}
++
++bool MQTTHumidifierComponent::send_initial_state() { return this->publish_state_(); }
++MQTT_COMPONENT_TYPE(MQTTHumidifierComponent, "humidifier")
++bool MQTTHumidifierComponent::publish_state_() {
++  char topic[MQTT_DEFAULT_TOPIC_MAX_LEN];
++  bool success = this->publish(this->get_state_topic_to_(topic), this->device_->is_on() ? "ON" : "OFF");
++  char device_class[MAX_DEVICE_CLASS_LENGTH];
++  const bool drying = strcmp(this->device_->get_device_class_to(device_class), "dehumidifier") == 0;
++  if (!this->publish(this->get_action_state_topic_to(topic), !this->device_->is_on() ? "off" : this->device_->is_active() ? (drying ? "drying" : "humidifying") : "idle")) success = false;
++  if (std::isnan(this->device_->current_humidity()) ? !this->publish(this->get_current_humidity_state_topic_to(topic), "None") : !this->publish_float_(this->get_current_humidity_state_topic_to(topic), this->device_->current_humidity(), 4)) success = false;
++  if (std::isnan(this->device_->target_humidity()) ? !this->publish(this->get_target_humidity_state_topic_to(topic), "None") : !this->publish_float_(this->get_target_humidity_state_topic_to(topic), this->device_->target_humidity(), 4)) success = false;
++  if (!this->device_->modes().empty() && !this->publish(this->get_mode_state_topic_to(topic), this->device_->mode().empty() ? this->mode_reset_payload_().c_str() : this->device_->mode().c_str())) success = false;
++  return success;
++}
++}  // namespace esphome::mqtt
++#endif
+diff --git a/esphome/components/mqtt/mqtt_humidifier.h b/esphome/components/mqtt/mqtt_humidifier.h
+new file mode 100644
+index 0000000..c3d1142
+--- /dev/null
++++ b/esphome/components/mqtt/mqtt_humidifier.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include "esphome/core/defines.h"
++#if defined(USE_MQTT) && defined(USE_HUMIDIFIER)
++#include "esphome/components/humidifier/humidifier.h"
++#include "mqtt_component.h"
++
++namespace esphome::mqtt {
++class MQTTHumidifierComponent final : public MQTTComponent {
++ public:
++  explicit MQTTHumidifierComponent(humidifier::Humidifier *device) : device_(device) {}
++  MQTT_COMPONENT_CUSTOM_TOPIC(target_humidity, command)
++  MQTT_COMPONENT_CUSTOM_TOPIC(target_humidity, state)
++  MQTT_COMPONENT_CUSTOM_TOPIC(current_humidity, state)
++  MQTT_COMPONENT_CUSTOM_TOPIC(mode, command)
++  MQTT_COMPONENT_CUSTOM_TOPIC(mode, state)
++  MQTT_COMPONENT_CUSTOM_TOPIC(action, state)
++  void setup() override;
++  void send_discovery(JsonObject root, SendDiscoveryConfig &config) override;
++  bool send_initial_state() override;
++  const char *component_type() const override;
++ protected:
++  const EntityBase *get_entity() const override { return this->device_; }
++  bool publish_state_();
++  std::string mode_reset_payload_() const;
++  humidifier::Humidifier *device_;
++};
++}  // namespace esphome::mqtt
++#endif
+diff --git a/esphome/components/template/humidifier/__init__.py b/esphome/components/template/humidifier/__init__.py
+new file mode 100644
+index 0000000..7a78a83
+--- /dev/null
++++ b/esphome/components/template/humidifier/__init__.py
+@@ -0,0 +1,92 @@
++import esphome.codegen as cg
++import esphome.config_validation as cv
++from esphome.components import binary_sensor, humidifier, switch, sensor, number, select
++import esphome.final_validate as fv
++from .. import template_ns
++
++TemplateHumidifier = template_ns.class_("TemplateHumidifier", cg.Component, humidifier.Humidifier)
++CONF_MODES = "modes"
++CONF_POWER = "power"
++CONF_CURRENT_HUMIDITY = "current_humidity"
++CONF_TARGET_HUMIDITY = "target_humidity"
++CONF_MODE = "mode"
++CONF_ACTIVE = "active"
++
++
++def validate_modes(value):
++    value = cv.ensure_list(cv.string_strict)(value)
++    if any(not mode for mode in value) or len(value) != len(set(value)):
++        raise cv.Invalid("modes must be non-empty and unique")
++    return value
++
++
++def validate_links(config):
++    if CONF_POWER not in config and any(k in config for k in (CONF_CURRENT_HUMIDITY, CONF_TARGET_HUMIDITY, CONF_MODE, CONF_ACTIVE)):
++        raise cv.Invalid("linked entities require power")
++    if CONF_POWER in config and CONF_TARGET_HUMIDITY not in config:
++        raise cv.Invalid("linked humidifier requires target_humidity")
++    if CONF_POWER in config and config[CONF_MODES] and CONF_MODE not in config:
++        raise cv.Invalid("linked modes require a select")
++    return config
++
++
++_RANGE_KEYS = (humidifier.CONF_MIN_HUMIDITY, humidifier.CONF_MAX_HUMIDITY, humidifier.CONF_HUMIDITY_STEP)
++_EXPLICIT = "_linked_explicit_range"
++
++
++def remember_explicit(config):
++    config = config.copy()
++    config[_EXPLICIT] = [key for key in (*_RANGE_KEYS, CONF_MODES) if key in config]
++    return config
++
++
++def final_validate(config):
++    explicit = config.pop(_EXPLICIT, [])
++    if CONF_POWER not in config:
++        return config
++    source = fv.get_declaring_config(config[CONF_TARGET_HUMIDITY])
++    source_keys = ("min_value", "max_value", "step")
++    for key, source_key in zip(_RANGE_KEYS, source_keys):
++        if source_key not in source:
++            if key not in explicit:
++                raise cv.Invalid(f"{key} must be explicit when linked number {source_key} is not declared in YAML")
++        else:
++            if key in explicit and config[key] != source[source_key]:
++                raise cv.Invalid(f"{key} conflicts with linked number {source_key}")
++            config[key] = source[source_key]
++    humidifier.validate_range(config)
++    if CONF_MODE in config:
++        options = fv.get_declaring_config(config[CONF_MODE]).get("options")
++        if options is None:
++            if CONF_MODES not in explicit or not config[CONF_MODES]:
++                raise cv.Invalid("modes must be explicit when linked select options are not declared in YAML")
++        else:
++            validate_modes(options)
++            if CONF_MODES in explicit and config[CONF_MODES] != options:
++                raise cv.Invalid("modes conflict with linked select options")
++            config[CONF_MODES] = options
++    return config
++
++
++FINAL_VALIDATE_SCHEMA = final_validate
++
++
++CONFIG_SCHEMA = cv.All(remember_explicit, humidifier.humidifier_schema(TemplateHumidifier).extend({
++    cv.Optional(_EXPLICIT): cv.ensure_list(cv.string),
++    cv.Optional(CONF_MODES, default=[]): validate_modes,
++    cv.Optional(CONF_POWER): cv.use_id(switch.Switch),
++    cv.Optional(CONF_CURRENT_HUMIDITY): cv.use_id(sensor.Sensor),
++    cv.Optional(CONF_TARGET_HUMIDITY): cv.use_id(number.Number),
++    cv.Optional(CONF_MODE): cv.use_id(select.Select),
++    cv.Optional(CONF_ACTIVE): cv.use_id(binary_sensor.BinarySensor),
++}).extend(cv.COMPONENT_SCHEMA), validate_links)
++
++
++async def to_code(config):
++    var = await humidifier.new_humidifier(config)
++    await cg.register_component(var, config)
++    cg.add(var.set_modes(config[CONF_MODES]))
++    for key in (CONF_POWER, CONF_CURRENT_HUMIDITY, CONF_TARGET_HUMIDITY, CONF_MODE, CONF_ACTIVE):
++        if key in config:
++            entity = await cg.get_variable(config[key])
++            cg.add(getattr(var, f"set_{key}")(entity))
+diff --git a/esphome/components/template/humidifier/template_humidifier.h b/esphome/components/template/humidifier/template_humidifier.h
+new file mode 100644
+index 0000000..270b5ca
+--- /dev/null
++++ b/esphome/components/template/humidifier/template_humidifier.h
+@@ -0,0 +1,170 @@
++#pragma once
++#include "esphome/core/component.h"
++#include "esphome/components/humidifier/humidifier.h"
++#ifdef USE_SWITCH
++#include "esphome/components/switch/switch.h"
++#endif
++#ifdef USE_SENSOR
++#include "esphome/components/sensor/sensor.h"
++#endif
++#ifdef USE_NUMBER
++#include "esphome/components/number/number.h"
++#endif
++#ifdef USE_SELECT
++#include "esphome/components/select/select.h"
++#endif
++#ifdef USE_BINARY_SENSOR
++#include "esphome/components/binary_sensor/binary_sensor.h"
++#endif
++
++namespace esphome::template_ {
++class TemplateHumidifier final : public Component, public humidifier::Humidifier {
++ public:
++#ifdef USE_SWITCH
++  void set_power(switch_::Switch *v) { power_ = v; }
++#endif
++#ifdef USE_SENSOR
++  void set_current_humidity(sensor::Sensor *v) { current_ = v; }
++#endif
++#ifdef USE_NUMBER
++  void set_target_humidity(number::Number *v) { target_ = v; }
++#endif
++#ifdef USE_SELECT
++  void set_mode(select::Select *v) { mode_select_ = v; }
++#endif
++#ifdef USE_BINARY_SENSOR
++  void set_active(binary_sensor::BinarySensor *v) { active_ = v; }
++#endif
++  void setup() override {
++#ifdef USE_SELECT
++    if (mode_select_) mode_select_->add_on_state_callback([this](size_t) { this->sync_(); });
++#endif
++#ifdef USE_SENSOR
++    if (current_) current_->add_on_state_callback([this](float) { this->sync_(); });
++#endif
++#ifdef USE_NUMBER
++    if (target_) target_->add_on_state_callback([this](float) { this->sync_(); });
++#endif
++#ifdef USE_BINARY_SENSOR
++    if (active_) active_->add_on_state_callback([this](bool) { this->sync_(); });
++#endif
++#ifdef USE_SWITCH
++    if (power_) {
++      power_->add_on_state_callback([this](bool) { this->sync_(); });
++      this->sync_();
++    }
++#endif
++  }
++  void loop() override {
++    const bool ready = this->check_traits_();
++    if (ready && !traits_ready_) this->sync_();
++    traits_ready_ = ready;
++  }
++ protected:
++  bool can_control() override {
++    const bool ready = this->check_traits_();
++    if (!ready) traits_ready_ = false;
++    return ready;
++  }
++  bool check_traits_() {
++#ifdef USE_NUMBER
++    if (target_ && (target_->traits.get_min_value() != this->min_humidity() ||
++                    target_->traits.get_max_value() != this->max_humidity() ||
++                    target_->traits.get_step() != this->humidity_step())) {
++      return false;
++    }
++#endif
++#ifdef USE_SELECT
++    if (mode_select_) {
++      const auto &options = mode_select_->traits.get_options();
++      if (options.size() != this->modes().size()) {
++        return false;
++      }
++      for (size_t i = 0; i < options.size(); i++) {
++        if (this->modes()[i] != options[i]) {
++          return false;
++        }
++      }
++    }
++#endif
++    return !this->is_failed();
++  }
++  void sync_() {
++    if (!this->can_control()) return;
++#ifdef USE_SWITCH
++    if (!power_ || !power_->has_state()) return;
++    humidifier::HumidifierCommand snapshot;
++    snapshot.on = power_->state;
++#ifdef USE_NUMBER
++    if (target_ && target_->has_state()) snapshot.target_humidity = target_->state;
++#endif
++#ifdef USE_SELECT
++    if (mode_select_ && mode_select_->has_state()) {
++      const auto index = mode_select_->active_index();
++      if (index && mode_select_->has_index(*index))
++        snapshot.mode = mode_select_->option_at(*index);
++      else
++        this->model_.clear_mode();
++    }
++#endif
++#ifdef USE_SENSOR
++    if (current_ && current_->has_state()) this->model_.set_current_humidity(current_->state);
++#endif
++#ifdef USE_BINARY_SENSOR
++    this->model_.set_active(active_ != nullptr && active_->has_state() && active_->state);
++#endif
++    // Validate attributes independently so one invalid source cannot hide another.
++    auto target = snapshot.target_humidity;
++    auto mode = snapshot.mode;
++    snapshot.target_humidity.reset();
++    snapshot.mode.reset();
++    this->model_.apply(snapshot);
++    if (target) {
++      humidifier::HumidifierCommand update;
++      update.target_humidity = target;
++      if (!this->model_.apply(update)) this->model_.clear_target_humidity();
++    }
++    if (mode) {
++      humidifier::HumidifierCommand update;
++      update.mode = mode;
++      this->model_.apply(update);
++    }
++    // A linked source may itself be optimistic; its state is not proof of hardware feedback.
++    this->publish_state();
++#endif
++  }
++  void control(const humidifier::HumidifierCommand &command) override {
++    if (!this->check_traits_()) return;
++#ifdef USE_SWITCH
++    if (power_) {
++      if (command.on) power_->control(*command.on);
++#ifdef USE_NUMBER
++      if (command.target_humidity && target_) target_->make_call().set_value(*command.target_humidity).perform();
++#endif
++#ifdef USE_SELECT
++      if (command.mode && mode_select_) mode_select_->make_call().set_option(*command.mode).perform();
++#endif
++      return;
++    }
++#endif
++    // Legacy standalone simulation deliberately remains optimistic.
++    this->publish_confirmed_state(command);
++  }
++  bool traits_ready_{false};
++#ifdef USE_SWITCH
++  switch_::Switch *power_{nullptr};
++#endif
++#ifdef USE_SENSOR
++  sensor::Sensor *current_{nullptr};
++#endif
++#ifdef USE_NUMBER
++  number::Number *target_{nullptr};
++#endif
++#ifdef USE_SELECT
++  select::Select *mode_select_{nullptr};
++#endif
++#ifdef USE_BINARY_SENSOR
++  binary_sensor::BinarySensor *active_{nullptr};
++#endif
++};
++}  // namespace esphome::template_
+diff --git a/esphome/components/web_server/list_entities.cpp b/esphome/components/web_server/list_entities.cpp
+index 9ecc888..3da15b2 100644
+--- a/esphome/components/web_server/list_entities.cpp
++++ b/esphome/components/web_server/list_entities.cpp
+@@ -24,6 +24,12 @@ bool ListEntitiesIterator::on_cover(cover::Cover *obj) {
+   return true;
+ }
+ #endif
++#ifdef USE_HUMIDIFIER
++bool ListEntitiesIterator::on_humidifier(humidifier::Humidifier *obj) {
++  this->send_all_(obj, WebServer::humidifier_all_json_generator);
++  return true;
++}
++#endif
+ #ifdef USE_FAN
+ bool ListEntitiesIterator::on_fan(fan::Fan *obj) {
+   this->send_all_(obj, WebServer::fan_all_json_generator);
+diff --git a/esphome/components/web_server/web_server.cpp b/esphome/components/web_server/web_server.cpp
+index 08d15ce..7165a36 100644
+--- a/esphome/components/web_server/web_server.cpp
++++ b/esphome/components/web_server/web_server.cpp
+@@ -1281,6 +1281,74 @@ void WebServer::select_json_(select::Select *obj, StringRef value, JsonDetail st
+ }
+ #endif
+ 
++#ifdef USE_HUMIDIFIER
++void WebServer::on_humidifier_update(humidifier::Humidifier *obj) {
++  this->send_state_event_(obj, humidifier_state_json_generator);
++}
++void WebServer::handle_humidifier_request(AsyncWebServerRequest *request, const UrlMatch &match) {
++  for (auto *obj : App.get_humidifiers()) {
++    auto entity_match = match.match_entity(obj);
++    if (!entity_match.matched) continue;
++    if (request->method() == HTTP_GET && entity_match.action_is_empty) {
++      json::JsonBuilder builder;
++      this->humidifier_json_(obj, get_request_detail(request), builder);
++      send_json(request, builder);
++      return;
++    }
++    if (request->method() != HTTP_POST || !match.method_equals(ESPHOME_F("set"))) {
++      request->send(404);
++      return;
++    }
++    humidifier::HumidifierCommand command;
++    if (request->hasArg(ESPHOME_F("on"))) {
++      auto value = request->arg(ESPHOME_F("on"));
++      if (value == "true" || value == "1") command.on = true;
++      else if (value == "false" || value == "0") command.on = false;
++      else { request->send(400); return; }
++    }
++    if (request->hasArg(ESPHOME_F("target_humidity"))) {
++      auto value = parse_number<float>(request->arg(ESPHOME_F("target_humidity")).c_str());
++      if (!value.has_value() || !std::isfinite(*value)) { request->send(400); return; }
++      command.target_humidity = *value;
++    }
++    if (request->hasArg(ESPHOME_F("mode")))
++      command.mode = std::string(request->arg(ESPHOME_F("mode")).c_str());
++    if (!command.on.has_value() && !command.target_humidity.has_value() && !command.mode.has_value()) {
++      request->send(400);
++      return;
++    }
++    this->defer([obj, command]() { obj->apply(command); });
++    request->send(200);
++    return;
++  }
++  request->send(404);
++}
++void WebServer::humidifier_state_json_generator(WebServer *server, void *source, json::JsonBuilder &builder) {
++  server->humidifier_json_(static_cast<humidifier::Humidifier *>(source), DETAIL_STATE, builder);
++}
++void WebServer::humidifier_all_json_generator(WebServer *server, void *source, json::JsonBuilder &builder) {
++  server->humidifier_json_(static_cast<humidifier::Humidifier *>(source), DETAIL_ALL, builder);
++}
++void WebServer::humidifier_json_(humidifier::Humidifier *obj, JsonDetail detail, json::JsonBuilder &builder) {
++  JsonObject root = builder.root();
++  set_json_id(root, obj, ESPHOME_F("humidifier"), detail);
++  root[ESPHOME_F("state")] = obj->is_on() ? "ON" : "OFF";
++  root[ESPHOME_F("on")] = obj->is_on();
++  root[ESPHOME_F("active")] = obj->is_active();
++  if (std::isfinite(obj->current_humidity())) root[ESPHOME_F("current_humidity")] = obj->current_humidity();
++  if (std::isfinite(obj->target_humidity())) root[ESPHOME_F("target_humidity")] = obj->target_humidity();
++  if (!obj->mode().empty()) root[ESPHOME_F("mode")] = obj->mode();
++  if (detail == DETAIL_ALL) {
++    root[ESPHOME_F("min_humidity")] = obj->min_humidity();
++    root[ESPHOME_F("max_humidity")] = obj->max_humidity();
++    root[ESPHOME_F("humidity_step")] = obj->humidity_step();
++    JsonArray modes = root[ESPHOME_F("modes")].to<JsonArray>();
++    for (const auto &mode : obj->modes()) modes.add(mode);
++    this->add_sorting_info_(root, obj);
++  }
++}
++#endif
++
+ #ifdef USE_CLIMATE
+ void WebServer::on_climate_update(climate::Climate *obj) { this->send_state_event_(obj, climate_state_json_generator); }
+ void WebServer::handle_climate_request(AsyncWebServerRequest *request, const UrlMatch &match) {
+@@ -2161,6 +2229,10 @@ bool WebServer::canHandle(AsyncWebServerRequest *request) const {
+     if (match.domain_equals(ESPHOME_F("select")))
+       return true;
+ #endif
++#ifdef USE_HUMIDIFIER
++    if (match.domain_equals(ESPHOME_F("humidifier")))
++      return true;
++#endif
+ #ifdef USE_CLIMATE
+     if (match.domain_equals(ESPHOME_F("climate")))
+       return true;
+@@ -2314,6 +2386,11 @@ void WebServer::handleRequest(AsyncWebServerRequest *request) {
+     this->handle_select_request(request, match);
+   }
+ #endif
++#ifdef USE_HUMIDIFIER
++  else if (match.domain_equals(ESPHOME_F("humidifier"))) {
++    this->handle_humidifier_request(request, match);
++  }
++#endif
+ #ifdef USE_CLIMATE
+   else if (match.domain_equals(ESPHOME_F("climate"))) {
+     this->handle_climate_request(request, match);
+diff --git a/esphome/components/web_server/web_server.h b/esphome/components/web_server/web_server.h
+index 86aa710..66b20ca 100644
+--- a/esphome/components/web_server/web_server.h
++++ b/esphome/components/web_server/web_server.h
+@@ -247,6 +247,13 @@ class WebServer final : public Component, public AsyncWebHandler {
+   static void binary_sensor_all_json_generator(WebServer *web_server, void *source, json::JsonBuilder &builder);
+ #endif
+ 
++#ifdef USE_HUMIDIFIER
++  void on_humidifier_update(humidifier::Humidifier *obj);
++  void handle_humidifier_request(AsyncWebServerRequest *request, const UrlMatch &match);
++  static void humidifier_state_json_generator(WebServer *, void *, json::JsonBuilder &);
++  static void humidifier_all_json_generator(WebServer *, void *, json::JsonBuilder &);
++  void humidifier_json_(humidifier::Humidifier *, JsonDetail, json::JsonBuilder &);
++#endif
+ #ifdef USE_FAN
+   void on_fan_update(fan::Fan *obj);
+ 
+diff --git a/esphome/core/defines.h b/esphome/core/defines.h
+index 4adc5c7..2a88d67 100644
+--- a/esphome/core/defines.h
++++ b/esphome/core/defines.h
+@@ -146,6 +146,7 @@
+ #define USE_EVENT
+ #define USE_EZSP_PROXY_TAP
+ #define USE_FAN
++#define USE_HUMIDIFIER
+ #define USE_FILESYSTEM
+ #define USE_FONT
+ #define USE_FEEDBACK_COVER_OVERSHOOT
+@@ -1179,6 +1180,7 @@
+ #define ESPHOME_ENTITY_DATETIME_COUNT 1
+ #define ESPHOME_ENTITY_EVENT_COUNT 1
+ #define ESPHOME_ENTITY_FAN_COUNT 1
++#define ESPHOME_ENTITY_HUMIDIFIER_COUNT 1
+ #define ESPHOME_ENTITY_INFRARED_COUNT 1
+ #define ESPHOME_ENTITY_LIGHT_COUNT 1
+ #define ESPHOME_ENTITY_LOCK_COUNT 1
+diff --git a/esphome/core/entity_includes.h b/esphome/core/entity_includes.h
+index b1310e1..87cfb15 100644
+--- a/esphome/core/entity_includes.h
++++ b/esphome/core/entity_includes.h
+@@ -14,6 +14,9 @@
+ #ifdef USE_FAN
+ #include "esphome/components/fan/fan.h"
+ #endif
++#ifdef USE_HUMIDIFIER
++#include "esphome/components/humidifier/humidifier.h"
++#endif
+ #ifdef USE_LIGHT
+ #include "esphome/components/light/light_state.h"
+ #endif
+diff --git a/esphome/core/entity_types.h b/esphome/core/entity_types.h
+index 7bd64dd..de79fec 100644
+--- a/esphome/core/entity_types.h
++++ b/esphome/core/entity_types.h
+@@ -31,6 +31,9 @@ ENTITY_CONTROLLER_TYPE_(cover::Cover, cover, covers, ESPHOME_ENTITY_COVER_COUNT,
+ #ifdef USE_FAN
+ ENTITY_CONTROLLER_TYPE_(fan::Fan, fan, fans, ESPHOME_ENTITY_FAN_COUNT, FAN, fan_update)
+ #endif
++#ifdef USE_HUMIDIFIER
++ENTITY_CONTROLLER_TYPE_(humidifier::Humidifier, humidifier, humidifiers, ESPHOME_ENTITY_HUMIDIFIER_COUNT, HUMIDIFIER, humidifier_update)
++#endif
+ #ifdef USE_LIGHT
+ ENTITY_CONTROLLER_TYPE_(light::LightState, light, lights, ESPHOME_ENTITY_LIGHT_COUNT, LIGHT, light_update)
+ #endif
+diff --git a/esphome/core/entity_types.py b/esphome/core/entity_types.py
+index ebb4892..9d03454 100644
+--- a/esphome/core/entity_types.py
++++ b/esphome/core/entity_types.py
+@@ -5,6 +5,7 @@ ENTITY_PLATFORMS: tuple[str, ...] = (
+     "binary_sensor",
+     "cover",
+     "fan",
++    "humidifier",
+     "light",
+     "sensor",
+     "switch",
+diff --git a/tests/components/humidifier/.gitignore b/tests/components/humidifier/.gitignore
+new file mode 100644
+index 0000000..d8b4157
+--- /dev/null
++++ b/tests/components/humidifier/.gitignore
+@@ -0,0 +1,5 @@
++# Gitignore settings for ESPHome
++# This is an example and may include too much for your use-case.
++# You can modify this file to suit your needs.
++/.esphome/
++/secrets.yaml
+diff --git a/tests/components/humidifier/README_dynamic_select.md b/tests/components/humidifier/README_dynamic_select.md
+new file mode 100644
+index 0000000..d684f30
+--- /dev/null
++++ b/tests/components/humidifier/README_dynamic_select.md
+@@ -0,0 +1,13 @@
++# Dynamic select regression (host)
++
++From the ESPHome repository root, using the project's ESPHome Python environment:
++
++```sh
++python -m esphome compile tests/components/humidifier/linked_dynamic_select.host.yaml
++ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
++  tests/components/humidifier/.esphome/build/linked-dynamic-select/.pioenvs/linked-dynamic-select/program
++```
++
++The fixture builds with ASan and UBSan, grows the actual select's options, publishes the new index while traits mismatch, shrinks the list, triggers synchronization through power, and verifies that the mode becomes unknown, power is retained, and a valid mode recovers. It exits successfully only after `DYNAMIC_SELECT_PASS`. Leak checking is disabled because the host fixture exits directly during startup.
++
++This protects the humidifier adapter, not every ESPHome select consumer. `Select::current_option()` in `select.h` also directly indexes the active index and can be unsafe if arbitrary code mutates traits without updating the select state. `homeassistant/select` maintains its index or clears its state when it changes its own options; other select consumers and externally mutated traits require separate review.
+diff --git a/tests/components/humidifier/README_late_traits.md b/tests/components/humidifier/README_late_traits.md
+new file mode 100644
+index 0000000..1161ace
+--- /dev/null
++++ b/tests/components/humidifier/README_late_traits.md
+@@ -0,0 +1,5 @@
++# Linked template: traits tardíos
++
++`linked_late_traits.host.yaml` usa un number y un select de prueba que publican sus traits 300 ms después de `setup()`. Compilar y ejecutar con ESPHome local en plataforma host. Comprueba bloqueo inicial, recuperación sin nueva publicación de fuente, rechazo durante incompatibilidad y recuperación posterior.
++
++Los traits no ofrecen notificaciones de cambio: el adaptador los comprueba en cada ciclo y antes de cada comando o sincronización. No distingue una configuración incorrecta permanente de una inicialización todavía pendiente y no tiene timeout. Mientras haya incompatibilidad no emite nuevos estados ni permite comandos. Si ya había publicado uno, el último estado puede permanecer visible en el cliente: esta implementación no dispone de señal de indisponibilidad ni puede retirar ese snapshot. Los traits anunciados por la API son los configurados estáticamente, no se renegocian dinámicamente. Si los traits coinciden por defecto antes de que la fuente los inicialice no existe un indicador genérico que permita saber que aún no son definitivos. Una fuente optimista tampoco confirma el estado físico.
+diff --git a/tests/components/humidifier/fixture_components/fixture_traits/__init__.py b/tests/components/humidifier/fixture_components/fixture_traits/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/components/humidifier/fixture_components/fixture_traits/fixture_traits.h b/tests/components/humidifier/fixture_components/fixture_traits/fixture_traits.h
+new file mode 100644
+index 0000000..621dd2c
+--- /dev/null
++++ b/tests/components/humidifier/fixture_components/fixture_traits/fixture_traits.h
+@@ -0,0 +1,23 @@
++#pragma once
++#include "esphome/core/component.h"
++#include "esphome/components/number/number.h"
++#include "esphome/components/select/select.h"
++
++namespace esphome::fixture_traits {
++class FixtureNumber : public number::Number, public Component {
++ public:
++  int calls{0};
++  void setup() override { traits.set_step(0); set_timeout(300, [this]() { traits.set_min_value(30); traits.set_max_value(80); traits.set_step(5); }); }
++  float get_setup_priority() const override { return setup_priority::HARDWARE; }
++ protected:
++  void control(float value) override { calls++; publish_state(value); }
++};
++class FixtureSelect : public select::Select, public Component {
++ public:
++  int calls{0};
++  void setup() override { traits.set_options({}); set_timeout(300, [this]() { traits.set_options({"Silent", "Turbo"}); }); }
++  float get_setup_priority() const override { return setup_priority::HARDWARE; }
++ protected:
++  void control(const std::string &value) override { calls++; publish_state(value); }
++};
++}
+diff --git a/tests/components/humidifier/fixture_components/fixture_traits/number.py b/tests/components/humidifier/fixture_components/fixture_traits/number.py
+new file mode 100644
+index 0000000..51ad1bf
+--- /dev/null
++++ b/tests/components/humidifier/fixture_components/fixture_traits/number.py
+@@ -0,0 +1,11 @@
++import esphome.codegen as cg
++from esphome.components import number
++from esphome.const import CONF_ID
++
++FixtureNumber = cg.esphome_ns.namespace('fixture_traits').class_('FixtureNumber', number.Number, cg.Component)
++CONFIG_SCHEMA = number.number_schema(FixtureNumber).extend(__import__('esphome.config_validation', fromlist=['COMPONENT_SCHEMA']).COMPONENT_SCHEMA)
++
++async def to_code(config):
++    var = cg.new_Pvariable(config[CONF_ID])
++    await cg.register_component(var, config)
++    await number.register_number(var, config, min_value=0, max_value=100, step=1)
+diff --git a/tests/components/humidifier/fixture_components/fixture_traits/select.py b/tests/components/humidifier/fixture_components/fixture_traits/select.py
+new file mode 100644
+index 0000000..5a23450
+--- /dev/null
++++ b/tests/components/humidifier/fixture_components/fixture_traits/select.py
+@@ -0,0 +1,12 @@
++import esphome.codegen as cg
++import esphome.config_validation as cv
++from esphome.components import select
++from esphome.const import CONF_ID
++
++FixtureSelect = cg.esphome_ns.namespace('fixture_traits').class_('FixtureSelect', select.Select, cg.Component)
++CONFIG_SCHEMA = select.select_schema(FixtureSelect).extend(cv.COMPONENT_SCHEMA)
++
++async def to_code(config):
++    var = cg.new_Pvariable(config[CONF_ID])
++    await cg.register_component(var, config)
++    await select.register_select(var, config, options=['Placeholder'])
+diff --git a/tests/components/humidifier/hygrostat.esp32.yaml b/tests/components/humidifier/hygrostat.esp32.yaml
+new file mode 100644
+index 0000000..68b34d1
+--- /dev/null
++++ b/tests/components/humidifier/hygrostat.esp32.yaml
+@@ -0,0 +1,19 @@
++esphome:
++  name: hygrostat-esp32-test
++esp32:
++  board: esp32dev
++  framework:
++    type: esp-idf
++logger:
++sensor:
++  - platform: template
++    id: humidity
++humidifier:
++  - platform: hygrostat
++    name: Hygrostat
++    sensor: humidity
++    sensor_timeout: 30s
++    humidify_action:
++      - logger.log: Humidifying
++    idle_action:
++      - logger.log: Idle
+diff --git a/tests/components/humidifier/hygrostat.host.yaml b/tests/components/humidifier/hygrostat.host.yaml
+new file mode 100644
+index 0000000..30c0b7f
+--- /dev/null
++++ b/tests/components/humidifier/hygrostat.host.yaml
+@@ -0,0 +1,55 @@
++esphome:
++  name: hygrostat-host-test
++  on_boot:
++    priority: -100
++    then:
++      - lambda: |-
++          assert(id(off_count) >= 1);
++          id(humidity).publish_state(40);
++          esphome::humidifier::HumidifierCommand cmd;
++          cmd.on = true;
++          assert(id(hygro).apply(cmd));
++          assert(!id(hygro).is_active());
++      - delay: 500ms
++      - lambda: |-
++          assert(id(hygro).is_active());
++          assert(id(on_count) == 1);
++          id(humidity).publish_state(60);
++          assert(id(hygro).is_active());
++      - delay: 500ms
++      - lambda: |-
++          assert(!id(hygro).is_active());
++          id(humidity).publish_state(40);
++          assert(!id(hygro).is_active());
++      - delay: 500ms
++      - lambda: |-
++          assert(id(hygro).is_active());
++          id(humidity).publish_state(NAN);
++          assert(!id(hygro).is_active());
++          assert(id(off_count) >= 3);
++          ESP_LOGI("hygrostat.test", "HOST_ASSERTIONS_PASSED");
++          exit(0);
++host:
++logger:
++globals:
++  - id: on_count
++    type: int
++    initial_value: '0'
++  - id: off_count
++    type: int
++    initial_value: '0'
++sensor:
++  - platform: template
++    id: humidity
++humidifier:
++  - platform: hygrostat
++    id: hygro
++    name: Hygrostat
++    sensor: humidity
++    default_target_humidity: 50
++    min_run_time: 400ms
++    min_off_time: 400ms
++    humidify_action:
++      - lambda: 'id(on_count)++;'
++    idle_action:
++      - lambda: 'id(off_count)++;'
+diff --git a/tests/components/humidifier/hygrostat_restore.host.yaml b/tests/components/humidifier/hygrostat_restore.host.yaml
+new file mode 100644
+index 0000000..3703c6e
+--- /dev/null
++++ b/tests/components/humidifier/hygrostat_restore.host.yaml
+@@ -0,0 +1,35 @@
++esphome:
++  name: hygrostat-restore-test
++  on_boot:
++    priority: -100
++    then:
++      - lambda: |-
++          assert(!id(hygro).is_active());
++          if (getenv("RESTORE_CHECK")) {
++            assert(id(hygro).is_on());
++            assert(id(hygro).target_humidity() == 65);
++            ESP_LOGI("hygrostat.test", "RESTORE_PASSED");
++          } else {
++            assert(!id(hygro).is_on());
++            esphome::humidifier::HumidifierCommand cmd;
++            cmd.on = true;
++            cmd.target_humidity = 65;
++            assert(id(hygro).apply(cmd));
++            assert(esphome::global_preferences->sync());
++          }
++          exit(0);
++host:
++logger:
++sensor:
++  - platform: template
++    id: humidity
++humidifier:
++  - platform: hygrostat
++    id: hygro
++    name: Restore Hygrostat
++    sensor: humidity
++    restore_state: true
++    humidify_action:
++      - lambda: 'assert(false);'
++    idle_action:
++      - lambda: 'return;'
+diff --git a/tests/components/humidifier/hygrostat_test_results.md b/tests/components/humidifier/hygrostat_test_results.md
+new file mode 100644
+index 0000000..63854d4
+--- /dev/null
++++ b/tests/components/humidifier/hygrostat_test_results.md
+@@ -0,0 +1,17 @@
++# Pruebas host de hygrostat — 2026-12-02
++
++Ejecutadas desde la raíz del repositorio con `/root/esphome-humidifier/.venv/bin/python -m esphome`.
++
++- `g++ -std=c++17 -Wall -Wextra -I. tests/unit_tests/hygrostat_logic_test.cpp -o /root/.hermes/cache/scratch/hygrostat_logic_test && /root/.hermes/cache/scratch/hygrostat_logic_test`: OK. Antes de la corrección fallaron las aserciones de igualdad con tolerancias cero y redondeadas.
++- `esphome compile tests/components/humidifier/hygrostat_timeout.host.yaml` y ejecución del `program` generado: `TIMEOUT_ASSERTIONS_PASSED`. Verifica actualización repetida, caducidad durante tiempo mínimo de marcha y recuperación.
++- Compilación y ejecución de `hygrostat.host.yaml`: `HOST_ASSERTIONS_PASSED`.
++- Compilación y dos ejecuciones aisladas de `hygrostat_restore.host.yaml`: `RESTORE_PASSED`.
++- `esphome config` con `sensor_timeout` de `0ms` y `2147483648ms`: ambos rechazados.
++
++## Revalidación de integración — 2026-12-02
++
++Con `/root/esphome-humidifier/.venv-protocol/bin/python -m esphome`, compiladas secuencialmente y ejecutadas las configuraciones host `hygrostat.host.yaml`, `hygrostat_timeout.host.yaml` y `hygrostat_restore.host.yaml`: `HOST_ASSERTIONS_PASSED`, `TIMEOUT_ASSERTIONS_PASSED` y `RESTORE_PASSED`, respectivamente. Restore se comprobó en dos procesos con directorio aislado. Compilado `invalid_sensor.host.yaml` y ejecutado `test_invalid_sensor_tcp.py`: válido → NaN → reconexión → recuperación, PASS. Test C++ `hygrostat_logic_test.cpp`: PASS.
++
++La compilación host `tests/humidifier_tcp.yaml` del proyecto padre y `tests/test_tcp_integration.py` pasaron con cliente real: descubrimiento, estados y comandos de template por TCP. Compilaciones ESP-IDF secuenciales: `mqtt.esp32.yaml` (template, RAM 27.1 %, flash 44.0 %) y `hygrostat.esp32.yaml` (RAM 12.4 %, flash 9.8 %); ambas terminaron con `Successfully compiled program`. No se cargaron en hardware.
++
++La implementación ya incluía `control()` como override cuando comenzó esta revalidación; despacha a `publish_confirmed_state()` y conserva la evaluación de timeout. No se ha probado con hardware. El timeout no detecta valores congelados que sigan publicándose.
+diff --git a/tests/components/humidifier/hygrostat_timeout.host.yaml b/tests/components/humidifier/hygrostat_timeout.host.yaml
+new file mode 100644
+index 0000000..0e4de93
+--- /dev/null
++++ b/tests/components/humidifier/hygrostat_timeout.host.yaml
+@@ -0,0 +1,49 @@
++esphome:
++  name: hygrostat-timeout-test
++  on_boot:
++    priority: -100
++    then:
++      - lambda: |-
++          id(humidity).publish_state(40);
++          esphome::humidifier::HumidifierCommand cmd;
++          cmd.on = true;
++          assert(id(hygro).apply(cmd));
++          assert(id(hygro).is_active());
++      - delay: 250ms
++      - lambda: |-
++          id(humidity).publish_state(40);
++          assert(id(hygro).is_active());
++      - delay: 250ms
++      - lambda: |-
++          assert(id(hygro).is_active());
++      - delay: 250ms
++      - lambda: |-
++          assert(!id(hygro).is_active());
++          assert(id(off_count) >= 2);
++          id(humidity).publish_state(40);
++          assert(id(hygro).is_active());
++      - delay: 500ms
++      - lambda: |-
++          assert(!id(hygro).is_active());
++          ESP_LOGI("hygrostat.test", "TIMEOUT_ASSERTIONS_PASSED");
++          exit(0);
++host:
++logger:
++globals:
++  - id: off_count
++    type: int
++    initial_value: '0'
++sensor:
++  - platform: template
++    id: humidity
++humidifier:
++  - platform: hygrostat
++    id: hygro
++    name: Hygrostat
++    sensor: humidity
++    sensor_timeout: 400ms
++    min_run_time: 10s
++    humidify_action:
++      - lambda: 'ESP_LOGI("hygrostat.test", "on");'
++    idle_action:
++      - lambda: 'id(off_count)++;'
+diff --git a/tests/components/humidifier/invalid_sensor.host.yaml b/tests/components/humidifier/invalid_sensor.host.yaml
+new file mode 100644
+index 0000000..46a703c
+--- /dev/null
++++ b/tests/components/humidifier/invalid_sensor.host.yaml
+@@ -0,0 +1,28 @@
++esphome:
++  name: humidifier-invalid-sensor-test
++host:
++logger:
++api:
++  port: 16055
++sensor:
++  - platform: template
++    id: humidity
++switch:
++  - platform: template
++    name: Sensor valid
++    id: sensor_valid
++    optimistic: true
++    turn_on_action:
++      - lambda: 'id(humidity).publish_state(40);'
++    turn_off_action:
++      - lambda: 'id(humidity).publish_state(NAN);'
++humidifier:
++  - platform: hygrostat
++    id: hygro
++    name: Test hygrostat
++    sensor: humidity
++    default_target_humidity: 50
++    humidify_action:
++      - logger.log: Humidifying
++    idle_action:
++      - logger.log: Idle
+diff --git a/tests/components/humidifier/linked_active.host.yaml b/tests/components/humidifier/linked_active.host.yaml
+new file mode 100644
+index 0000000..43b2b7f
+--- /dev/null
++++ b/tests/components/humidifier/linked_active.host.yaml
+@@ -0,0 +1,37 @@
++esphome:
++  name: linked-active
++  on_boot:
++    priority: -100
++    then:
++      - lambda: |-
++          id(pwr).publish_state(true);
++          id(act).publish_state(true);
++          assert(id(hum).is_active());
++          id(act).publish_state(false);
++          assert(!id(hum).is_active());
++          ESP_LOGI("test", "LINKED_ACTIVE_PASS");
++          exit(0);
++host:
++logger:
++switch:
++  - platform: template
++    id: pwr
++    optimistic: true
++binary_sensor:
++  - platform: template
++    id: act
++    lambda: return false;
++number:
++  - platform: template
++    id: tar
++    min_value: 30
++    max_value: 80
++    step: 1
++    optimistic: true
++humidifier:
++  - platform: template
++    id: hum
++    name: Linked active
++    power: pwr
++    target_humidity: tar
++    active: act
+diff --git a/tests/components/humidifier/linked_dynamic_select.host.yaml b/tests/components/humidifier/linked_dynamic_select.host.yaml
+new file mode 100644
+index 0000000..996ac47
+--- /dev/null
++++ b/tests/components/humidifier/linked_dynamic_select.host.yaml
+@@ -0,0 +1,47 @@
++esphome:
++  name: linked-dynamic-select
++  build_flags:
++    - -fsanitize=address,undefined
++    - -fno-omit-frame-pointer
++  on_boot:
++    priority: -100
++    then:
++      - lambda: |-
++          id(pwr).publish_state(true);
++          id(sel).publish_state("Turbo");
++          assert(id(hum).mode() == "Turbo");
++          id(sel).traits.set_options({"Silent", "Turbo", "Extra"});
++          id(sel).publish_state("Extra");
++          id(sel).traits.set_options({"Silent", "Turbo"});
++          id(pwr).publish_state(false);
++          assert(id(hum).mode().empty());
++          assert(!id(hum).is_on());
++          id(sel).publish_state("Silent");
++          assert(id(hum).mode() == "Silent");
++          ESP_LOGI("test", "DYNAMIC_SELECT_PASS");
++          exit(0);
++host:
++logger:
++switch:
++  - platform: template
++    id: pwr
++    optimistic: true
++number:
++  - platform: template
++    id: tar
++    min_value: 30
++    max_value: 80
++    step: 5
++    optimistic: true
++select:
++  - platform: template
++    id: sel
++    options: [Silent, Turbo]
++    optimistic: true
++humidifier:
++  - platform: template
++    id: hum
++    name: Linked dynamic select
++    power: pwr
++    target_humidity: tar
++    mode: sel
+diff --git a/tests/components/humidifier/linked_late_traits.host.yaml b/tests/components/humidifier/linked_late_traits.host.yaml
+new file mode 100644
+index 0000000..a387f2c
+--- /dev/null
++++ b/tests/components/humidifier/linked_late_traits.host.yaml
+@@ -0,0 +1,71 @@
++esphome:
++  name: linked-late-traits
++  on_boot:
++    priority: -100
++    then:
++      - lambda: |-
++          using esphome::humidifier::HumidifierCommand;
++          id(hum).add_on_state_callback([]() { id(states)++; });
++          id(pwr).publish_state(true);
++          id(tar).publish_state(45);
++          HumidifierCommand cmd;
++          cmd.target_humidity = 50;
++          assert(!id(hum).is_failed());
++          assert(!id(hum).apply(cmd));
++          assert(id(tar).calls == 0);
++          assert(id(states) == 0);
++      - delay: 600ms
++      - lambda: |-
++          using esphome::humidifier::HumidifierCommand;
++          assert(id(states) > 0);
++          assert(id(hum).target_humidity() == 45);
++          HumidifierCommand cmd;
++          cmd.target_humidity = 50;
++          assert(id(hum).apply(cmd));
++          assert(id(tar).calls == 1);
++          id(sel).traits.set_options({"Silent", "Other"});
++          assert(!id(hum).apply(cmd));
++          id(tar).publish_state(55);
++          assert(id(hum).target_humidity() == 50);
++          id(sel).traits.set_options({"Silent", "Turbo"});
++      - delay: 100ms
++      - lambda: |-
++          using esphome::humidifier::HumidifierCommand;
++          assert(id(hum).target_humidity() == 55);
++          HumidifierCommand cmd;
++          cmd.target_humidity = 60;
++          assert(id(hum).apply(cmd));
++          assert(id(tar).calls == 2);
++          ESP_LOGI("test", "LATE_TRAITS_PASS");
++          exit(0);
++host:
++logger:
++external_components:
++  - source:
++      type: local
++      path: fixture_components
++globals:
++  - id: states
++    type: int
++    initial_value: '0'
++switch:
++  - platform: template
++    id: pwr
++    optimistic: true
++number:
++  - platform: fixture_traits
++    id: tar
++select:
++  - platform: fixture_traits
++    id: sel
++humidifier:
++  - platform: template
++    id: hum
++    name: Late traits
++    power: pwr
++    target_humidity: tar
++    mode: sel
++    min_humidity: 30
++    max_humidity: 80
++    humidity_step: 5
++    modes: [Silent, Turbo]
+diff --git a/tests/components/humidifier/linked_regression.host.yaml b/tests/components/humidifier/linked_regression.host.yaml
+new file mode 100644
+index 0000000..494d8b2
+--- /dev/null
++++ b/tests/components/humidifier/linked_regression.host.yaml
+@@ -0,0 +1,48 @@
++esphome:
++  name: linked-regression
++  on_boot:
++    priority: -100
++    then:
++      - lambda: |-
++          id(pwr).publish_state(true);
++          id(tar).publish_state(60);
++          assert(id(hum).target_humidity() == 60);
++          id(tar).publish_state(NAN);
++          assert(std::isnan(id(hum).target_humidity()));
++          id(tar).publish_state(55.5f);
++          assert(std::isnan(id(hum).target_humidity()));
++          id(tar).publish_state(65);
++          assert(id(hum).target_humidity() == 65);
++          assert(id(hum).min_humidity() == 30);
++          assert(id(hum).max_humidity() == 80);
++          assert(id(hum).humidity_step() == 5);
++          assert(id(hum).modes().size() == 2);
++          id(sel).publish_state("Turbo");
++          assert(id(hum).mode() == "Turbo");
++          ESP_LOGI("test", "LINKED_REGRESSION_PASS");
++          exit(0);
++host:
++logger:
++switch:
++  - platform: template
++    id: pwr
++    optimistic: true
++number:
++  - platform: template
++    id: tar
++    min_value: 30
++    max_value: 80
++    step: 5
++    optimistic: true
++select:
++  - platform: template
++    id: sel
++    options: [Silent, Turbo]
++    optimistic: true
++humidifier:
++  - platform: template
++    id: hum
++    name: Linked regression
++    power: pwr
++    target_humidity: tar
++    mode: sel
+diff --git a/tests/components/humidifier/linked_traits.host.yaml b/tests/components/humidifier/linked_traits.host.yaml
+new file mode 100644
+index 0000000..08dfae4
+--- /dev/null
++++ b/tests/components/humidifier/linked_traits.host.yaml
+@@ -0,0 +1,34 @@
++esphome:
++  name: linked-traits-regression
++  on_boot:
++    priority: -100
++    then:
++      - lambda: |-
++          id(tar).traits.set_step(2);
++          esphome::humidifier::HumidifierCommand cmd;
++          cmd.target_humidity = 50;
++          assert(!id(hum).apply(cmd));
++          assert(!id(hum).is_failed());
++          id(tar).traits.set_step(1);
++          assert(id(hum).apply(cmd));
++          ESP_LOGI("test", "TRAITS_MISMATCH_PASS");
++          exit(0);
++host:
++logger:
++switch:
++  - platform: template
++    id: pwr
++    optimistic: true
++number:
++  - platform: template
++    id: tar
++    min_value: 0
++    max_value: 100
++    step: 1
++    optimistic: true
++humidifier:
++  - platform: template
++    id: hum
++    name: Traits regression
++    power: pwr
++    target_humidity: tar
+diff --git a/tests/components/humidifier/mqtt.esp32.yaml b/tests/components/humidifier/mqtt.esp32.yaml
+new file mode 100644
+index 0000000..d3dee0c
+--- /dev/null
++++ b/tests/components/humidifier/mqtt.esp32.yaml
+@@ -0,0 +1,20 @@
++esphome:
++  name: humidifier-mqtt-test
++esp32:
++  board: esp32dev
++  framework:
++    type: esp-idf
++logger:
++wifi:
++  ssid: test
++  password: testpassword
++mqtt:
++  broker: 127.0.0.1
++humidifier:
++  - platform: template
++    name: Test Humidifier
++    modes: [Silent, Turbo]
++    min_humidity: 30
++    max_humidity: 70
++    humidity_step: 5
++    command_topic: custom/humidifier/set
+diff --git a/tests/components/humidifier/range.host.yaml b/tests/components/humidifier/range.host.yaml
+new file mode 100644
+index 0000000..978fb44
+--- /dev/null
++++ b/tests/components/humidifier/range.host.yaml
+@@ -0,0 +1,13 @@
++esphome:
++  name: humidifier-range-test
++host:
++logger:
++api:
++  port: 16054
++humidifier:
++  - platform: template
++    name: Range Humidifier
++    modes: [Silent, Turbo]
++    min_humidity: 30
++    max_humidity: 70
++    humidity_step: 5
+diff --git a/tests/components/humidifier/test.host.yaml b/tests/components/humidifier/test.host.yaml
+new file mode 100644
+index 0000000..b35693a
+--- /dev/null
++++ b/tests/components/humidifier/test.host.yaml
+@@ -0,0 +1,64 @@
++esphome:
++  name: humidifier-host-test
++  on_boot:
++    then:
++      - lambda: |-
++          class DeferredHumidifier : public esphome::humidifier::Humidifier {
++           public:
++            esphome::humidifier::HumidifierCommand pending;
++            int requests = 0;
++            void confirm() { assert(publish_confirmed_state(pending)); }
++           protected:
++            void control(const esphome::humidifier::HumidifierCommand &command) override {
++              pending = command;
++              requests++;
++            }
++          } physical;
++          physical.set_modes({"Silent"});
++          int physical_updates = 0;
++          physical.add_on_state_callback([&]() { physical_updates++; });
++          esphome::humidifier::Humidifier *base = &physical;
++          esphome::humidifier::HumidifierCommand request;
++          request.on = true;
++          request.target_humidity = 55;
++          request.mode = "Silent";
++          assert(base->apply(request));
++          assert(physical.requests == 1 && !physical.is_on());
++          assert(std::isnan(physical.target_humidity()) && physical.mode().empty());
++          assert(physical_updates == 0 && !physical.has_state());
++          request.mode = "invalid";
++          assert(!base->apply(request));
++          assert(physical.requests == 1 && physical_updates == 0);
++          physical.confirm();
++          assert(physical.is_on() && physical.target_humidity() == 55 && physical.mode() == "Silent");
++          assert(physical_updates == 1 && physical.has_state());
++          assert(App.get_humidifiers().size() == 1);
++          assert(App.get_humidifiers()[0] == id(test_humidifier));
++          static int updates = 0;
++          id(test_humidifier).add_on_state_callback([]() { updates++; });
++          esphome::humidifier::HumidifierCommand cmd;
++          cmd.on = true;
++          cmd.target_humidity = 55;
++          cmd.mode = "Silent";
++          assert(id(test_humidifier).apply(cmd));
++          assert(id(test_humidifier).is_on());
++          assert(id(test_humidifier).target_humidity() == 55);
++          assert(id(test_humidifier).mode() == "Silent");
++          cmd.on = false;
++          cmd.mode = "invalid";
++          assert(!id(test_humidifier).apply(cmd));
++          assert(id(test_humidifier).is_on());
++          assert(updates == 1);
++          assert(id(test_humidifier).set_current_humidity(40));
++          id(test_humidifier).set_active(true);
++          assert(id(test_humidifier).is_active());
++          assert(id(test_humidifier).current_humidity() == 40);
++          assert(updates == 3);
++          ESP_LOGI("humidifier.test", "HOST_ASSERTIONS_PASSED");
++host:
++logger:
++humidifier:
++  - platform: template
++    id: test_humidifier
++    name: Test Humidifier
++    modes: [Silent, Turbo]
+diff --git a/tests/components/humidifier/test_hygrostat_device_class.py b/tests/components/humidifier/test_hygrostat_device_class.py
+new file mode 100644
+index 0000000..4676402
+--- /dev/null
++++ b/tests/components/humidifier/test_hygrostat_device_class.py
+@@ -0,0 +1,29 @@
++"""A humidifying-only hygrostat must not advertise itself as a dehumidifier."""
++import subprocess
++import sys
++
++import pytest
++
++
++@pytest.mark.parametrize(("device_class", "valid"), [("humidifier", True), ("dehumidifier", False)])
++def test_hygrostat_device_class(tmp_path, device_class, valid):
++    config = tmp_path / "test.yaml"
++    config.write_text(f'''esphome:
++  name: hygrostat-class-test
++host:
++sensor:
++  - platform: template
++    id: humidity_sensor
++humidifier:
++  - platform: hygrostat
++    name: Test
++    device_class: {device_class}
++    sensor: humidity_sensor
++    humidify_action:
++      - logger.log: "humidify"
++    idle_action:
++      - logger.log: "idle"
++logger:
++''')
++    result = subprocess.run([sys.executable, "-m", "esphome", "config", str(config)], capture_output=True, text=True)
++    assert (result.returncode == 0) == valid, result.stdout + result.stderr
+diff --git a/tests/components/humidifier/test_invalid_sensor_tcp.py b/tests/components/humidifier/test_invalid_sensor_tcp.py
+new file mode 100644
+index 0000000..4fea426
+--- /dev/null
++++ b/tests/components/humidifier/test_invalid_sensor_tcp.py
+@@ -0,0 +1,78 @@
++"""Exercise sensor invalidation with a real host and aioesphomeapi TCP client."""
++import asyncio
++import math
++import socket
++import subprocess
++import time
++from pathlib import Path
++
++from aioesphomeapi import APIClient
++from aioesphomeapi.model import HumidifierInfo, HumidifierState, SwitchInfo
++
++BINARY = Path(__file__).parent / '.esphome/build/humidifier-invalid-sensor-test/.pioenvs/humidifier-invalid-sensor-test/program'
++
++
++async def next_humidity(queue, predicate):
++    async with asyncio.timeout(5):
++        while True:
++            state = await queue.get()
++            if isinstance(state, HumidifierState) and predicate(state):
++                return state
++
++
++async def connect():
++    client = APIClient('127.0.0.1', 16055)
++    await client.connect(login=True)
++    entities, _ = await client.list_entities_services()
++    humidity = next(e for e in entities if isinstance(e, HumidifierInfo))
++    switch = next(e for e in entities if isinstance(e, SwitchInfo))
++    queue = asyncio.Queue()
++    client.subscribe_states(queue.put_nowait)
++    return client, humidity, switch, queue
++
++
++async def exercise():
++    client, humidity, switch, queue = await connect()
++    try:
++        await next_humidity(queue, lambda s: math.isnan(s.current_humidity))
++        client.switch_command(switch.key, True)
++        await next_humidity(queue, lambda s: s.current_humidity == 40)
++        client.humidifier_command(humidity.key, on=True)
++        await next_humidity(queue, lambda s: s.active)
++        client.switch_command(switch.key, False)
++        await next_humidity(queue, lambda s: math.isnan(s.current_humidity) and not s.active)
++    finally:
++        await client.disconnect()
++    client, humidity, switch, queue = await connect()
++    try:
++        await next_humidity(queue, lambda s: math.isnan(s.current_humidity) and not s.active)
++        client.switch_command(switch.key, True)
++        await next_humidity(queue, lambda s: s.current_humidity == 40 and s.active)
++        print('PASS: valid → NaN → reconnect → recovery via real TCP client')
++    finally:
++        await client.disconnect()
++
++
++def main():
++    with socket.socket() as sock:
++        sock.bind(('127.0.0.1', 16055))
++    process = subprocess.Popen([str(BINARY)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    try:
++        for _ in range(100):
++            if process.poll() is not None:
++                raise RuntimeError(f'Host exited: {process.returncode}')
++            try:
++                with socket.create_connection(('127.0.0.1', 16055), timeout=0.1):
++                    break
++            except OSError:
++                time.sleep(0.1)
++        else:
++            raise TimeoutError('Host API did not start')
++        asyncio.run(exercise())
++    finally:
++        process.terminate()
++        process.wait(timeout=5)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/components/humidifier/test_linked_validation.py b/tests/components/humidifier/test_linked_validation.py
+new file mode 100644
+index 0000000..9adccf6
+--- /dev/null
++++ b/tests/components/humidifier/test_linked_validation.py
+@@ -0,0 +1,67 @@
++"""Run with the project's ESPHome environment and PYTHONPATH=repositories/esphome."""
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++BASE = '''esphome:\n  name: linked-validation\nhost:\nlogger:\nswitch:\n  - platform: template\n    id: pwr\n    optimistic: true\nbinary_sensor:\n  - platform: template\n    id: act\n    lambda: return false;\nnumber:\n  - platform: template\n    id: tar\n    min_value: 30\n    max_value: 80\n    step: 5\n    optimistic: true\nselect:\n  - platform: template\n    id: sel\n    options: [Silent, Turbo]\n    optimistic: true\nhumidifier:\n  - platform: template\n    name: Test\n    power: pwr\n'''
++
++class LinkedValidationTest(unittest.TestCase):
++    def config(self, extra, base=BASE):
++        with tempfile.TemporaryDirectory() as d:
++            path = Path(d) / 'config.yaml'
++            path.write_text(base + extra)
++            return subprocess.run([sys.executable, '-m', 'esphome', 'config', str(path)], capture_output=True, text=True, env=os.environ.copy())
++
++    def test_active_requires_power(self):
++        result = self.config('    active: act\n', BASE.replace('    power: pwr\n', ''))
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++        self.assertIn('linked entities require power', result.stdout + result.stderr)
++
++    def test_active_link_accepted(self):
++        result = self.config('    target_humidity: tar\n    active: act\n')
++        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
++        self.assertIn('active: act', result.stdout)
++
++    def test_requires_target(self):
++        result = self.config('')
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++
++    def test_modes_require_select(self):
++        result = self.config('    target_humidity: tar\n    modes: [Silent]\n')
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++
++    def test_explicit_mismatched_range_rejected(self):
++        result = self.config('    target_humidity: tar\n    min_humidity: 10\n')
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++
++    def test_explicit_mismatched_modes_rejected(self):
++        result = self.config('    target_humidity: tar\n    mode: sel\n    modes: [Silent]\n')
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++
++    def test_explicit_empty_modes_rejected(self):
++        result = self.config('    target_humidity: tar\n    mode: sel\n    modes: []\n')
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++
++    def test_derived_range_and_modes(self):
++        result = self.config('    target_humidity: tar\n    mode: sel\n')
++        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
++        self.assertIn('min_humidity: 30', result.stdout)
++        self.assertIn('max_humidity: 80', result.stdout)
++        self.assertIn('humidity_step: 5', result.stdout)
++
++    def test_missing_source_traits_require_explicit_values(self):
++        fixture = Path(__file__).resolve().parents[5] / 'tests' / 'humidifier_fixture_traits.yaml'
++        text = fixture.read_text().replace('path: fixture_components', f'path: {fixture.parent}/fixture_components')
++        for key in ('min_humidity: 30', 'max_humidity: 80', 'humidity_step: 5', 'modes: [Silent, Turbo]'):
++            with self.subTest(key=key), tempfile.TemporaryDirectory() as d:
++                path = Path(d) / 'config.yaml'
++                path.write_text('\n'.join(line for line in text.split('\n') if line.strip() != key))
++                result = subprocess.run([sys.executable, '-m', 'esphome', 'config', str(path)], capture_output=True, text=True)
++                self.assertNotEqual(result.returncode, 0, result.stdout)
++                self.assertIn('must be explicit', result.stdout + result.stderr)
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/components/humidifier/test_range_config.py b/tests/components/humidifier/test_range_config.py
+new file mode 100644
+index 0000000..736432c
+--- /dev/null
++++ b/tests/components/humidifier/test_range_config.py
+@@ -0,0 +1,39 @@
++"""Validate complete host YAML, including rejected ranges."""
++import os
++import subprocess
++import sys
++
++import pytest
++
++
++@pytest.mark.parametrize(('minimum', 'maximum', 'step', 'valid'), [
++    ('0', '100', '1', True),
++    ('30', '70', '2.5', False),
++    ('30.5', '70.5', '1', False),
++    ('30', '70.5', '1', False),
++    ('30', '70', '5', True),
++    ('-1', '70', '1', False),
++    ('30', '101', '1', False),
++    ('70', '30', '1', False),
++    ('30', '30', '1', False),
++    ('30', '70', '0', False),
++    ('30', '70', '-1', False),
++    ('30', '70', '41', False),
++    ('30', '70', '3', False),
++    ('.nan', '70', '1', False),
++    ('30', '70', '.inf', False),
++])
++def test_config_range(tmp_path, minimum, maximum, step, valid):
++    config = tmp_path / 'test.yaml'
++    config.write_text(f'''esphome:
++  name: humidifier-validation
++host:
++humidifier:
++  - platform: template
++    name: Test
++    min_humidity: {minimum}
++    max_humidity: {maximum}
++    humidity_step: {step}
++''')
++    result = subprocess.run([os.environ.get('ESPHOME_PYTHON', sys.executable), '-m', 'esphome', 'config', str(config)], capture_output=True, text=True)
++    assert (result.returncode == 0) == valid, result.stdout + result.stderr
+diff --git a/tests/components/humidifier/test_range_tcp.py b/tests/components/humidifier/test_range_tcp.py
+new file mode 100644
+index 0000000..438f39b
+--- /dev/null
++++ b/tests/components/humidifier/test_range_tcp.py
+@@ -0,0 +1,58 @@
++"""Run after `esphome compile tests/components/humidifier/range.host.yaml`."""
++import asyncio
++import socket
++import subprocess
++import time
++from pathlib import Path
++
++from aioesphomeapi import APIClient
++from aioesphomeapi.model import HumidifierInfo
++
++BINARY = Path(__file__).parent / '.esphome/build/humidifier-range-test/.pioenvs/humidifier-range-test/program'
++
++
++async def exercise():
++    client = APIClient('127.0.0.1', 16054)
++    await client.connect(login=True)
++    try:
++        entities, _ = await client.list_entities_services()
++        info = next(x for x in entities if isinstance(x, HumidifierInfo))
++        assert (info.min_humidity, info.max_humidity, info.humidity_step) == (30, 70, 5)
++        states = asyncio.Queue()
++        client.subscribe_states(states.put_nowait)
++        await asyncio.wait_for(states.get(), 5)
++        client.humidifier_command(info.key, target_humidity=35)
++        assert (await asyncio.wait_for(states.get(), 5)).target_humidity == 35
++        for value in (29, 71, 33, 32.5, float('nan'), float('inf')):
++            client.humidifier_command(info.key, on=True, target_humidity=value)
++        client.humidifier_command(info.key, mode='Turbo')
++        state = await asyncio.wait_for(states.get(), 5)
++        assert not state.on and state.target_humidity == 35 and state.mode == 'Turbo', state
++        print('PASS: TCP configured metadata, valid and atomic invalid commands')
++    finally:
++        await client.disconnect()
++
++
++def main():
++    with socket.socket() as sock:
++        sock.bind(('127.0.0.1', 16054))
++    process = subprocess.Popen([str(BINARY)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    try:
++        for _ in range(100):
++            if process.poll() is not None:
++                raise RuntimeError(f'Host exited: {process.returncode}')
++            try:
++                with socket.create_connection(('127.0.0.1', 16054), timeout=0.1):
++                    break
++            except OSError:
++                time.sleep(0.1)
++        else:
++            raise TimeoutError('Host API did not start')
++        asyncio.run(exercise())
++    finally:
++        process.terminate()
++        process.wait(timeout=5)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/unit_tests/humidifier_model_test.cpp b/tests/unit_tests/humidifier_model_test.cpp
+new file mode 100644
+index 0000000..d62834f
+--- /dev/null
++++ b/tests/unit_tests/humidifier_model_test.cpp
+@@ -0,0 +1,66 @@
++#include "esphome/components/humidifier/humidifier_model.h"
++#include <cassert>
++#include <limits>
++
++using namespace esphome::humidifier;
++
++int main() {
++  HumidifierModel h({"Silent", "Turbo"});
++  assert(!h.is_on() && !h.is_active());
++  HumidifierCommand cmd;
++  cmd.on = true;
++  assert(h.apply(cmd));
++  assert(h.is_on() && !h.is_active()); // power and activity are independent
++  h.set_active(true);
++  cmd = {};
++  cmd.target_humidity = 0;
++  assert(h.apply(cmd));
++  assert(h.target_humidity() == 0 && h.is_on() && h.is_active());
++  cmd = {};
++  cmd.target_humidity = 100;
++  cmd.mode = "Silent";
++  assert(h.apply(cmd));
++  assert(h.target_humidity() == 100 && h.mode() == "Silent");
++  cmd = {};
++  cmd.on = false;
++  cmd.mode = "invalid";
++  assert(!h.apply(cmd)); // invalid combined commands must not partially apply
++  assert(h.is_on() && h.mode() == "Silent");
++  cmd = {};
++  cmd.target_humidity = 101;
++  assert(!h.apply(cmd));
++  cmd.target_humidity = -1;
++  assert(!h.apply(cmd));
++  cmd.target_humidity = std::numeric_limits<float>::quiet_NaN();
++  assert(!h.apply(cmd));
++  assert(!h.set_current_humidity(101));
++  assert(h.set_current_humidity(45));
++  assert(h.current_humidity() == 45);
++  assert(!h.set_current_humidity(std::numeric_limits<float>::quiet_NaN()));
++  assert(std::isnan(h.current_humidity()));
++  assert(h.set_current_humidity(45));
++  assert(!h.set_current_humidity(101));
++  assert(std::isnan(h.current_humidity()));
++  cmd = {};
++  cmd.on = false;
++  cmd.mode = "Turbo";
++  assert(h.apply(cmd));
++  assert(!h.is_on() && h.is_active() && h.mode() == "Turbo");
++  cmd = {};
++  cmd.target_humidity = std::numeric_limits<float>::infinity();
++  assert(!h.apply(cmd));
++  assert(h.target_humidity() == 100);
++  h.set_humidity_range(30, 70, 2.5);
++  assert(h.min_humidity() == 30 && h.max_humidity() == 70 && h.humidity_step() == 2.5);
++  cmd = {};
++  cmd.target_humidity = 32.5;
++  assert(h.apply(cmd));
++  cmd.on = true;
++  cmd.target_humidity = 33;
++  assert(!h.apply(cmd) && !h.is_on() && h.target_humidity() == 32.5);
++  cmd.target_humidity = 29;
++  assert(!h.apply(cmd));
++  cmd.target_humidity = 71;
++  assert(!h.apply(cmd));
++  assert(h.set_current_humidity(10)); // sensor readings need not respect target limits
++}
+diff --git a/tests/unit_tests/hygrostat_logic_test.cpp b/tests/unit_tests/hygrostat_logic_test.cpp
+new file mode 100644
+index 0000000..a67afb8
+--- /dev/null
++++ b/tests/unit_tests/hygrostat_logic_test.cpp
+@@ -0,0 +1,29 @@
++#include "esphome/components/hygrostat/hygrostat_logic.h"
++#include <cassert>
++#include <cmath>
++#include <cstdint>
++using esphome::hygrostat::HygrostatLogic;
++int main() {
++  HygrostatLogic zero(0, 0, 0, 0);
++  assert(zero.update(0, true, 49, 50));
++  assert(!zero.update(1, true, 50, 50));
++  assert(!zero.update(2, true, 50, 50));
++  assert(!zero.update(3, true, 50, 50));
++  // Tiny tolerances can round both floating-point thresholds to the target.
++  HygrostatLogic rounded(1e-8f, 1e-8f, 0, 0);
++  assert(rounded.update(0, true, 49, 50));
++  assert(!rounded.update(1, true, 50, 50));
++  assert(!rounded.update(2, true, 50, 50));
++  HygrostatLogic h(2, 3, 1000, 2000);
++  assert(!h.update(0, true, NAN, 50));
++  assert(!h.update(1999, true, 47, 50));
++  assert(h.update(2000, true, 48, 50));
++  assert(h.update(2500, true, 53, 50));
++  assert(!h.update(3000, true, 53, 50));
++  assert(!h.update(3100, true, 47, 50));
++  assert(!h.update(3200, true, NAN, 50));
++  assert(!h.update(4999, true, 47, 50));
++  assert(h.update(5000, true, 47, 50));
++  assert(!h.update(5001, false, 47, 50));
++  assert(!h.update(7001, true, INFINITY, 50));
++}
